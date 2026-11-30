@@ -156,6 +156,8 @@ export type TradersLinkAiReadGenerationInput = {
   generationId?: string;
   /** Only the runtime's durable owner-review cycle may enable this. */
   ownerReviewRequired?: boolean;
+  /** Server-selected destination for a private Company Details result. */
+  resultDestination?: "company_owner";
   onAttempt?: (attempt: TradersLinkAiReadAttempt) => void;
   onAuditCapture?: (result: AiReadAuditResult) => void;
   onValidationDecision?: (decision: Record<string, unknown>) => void;
@@ -2333,6 +2335,12 @@ function compactResearch(research: RecentWebsiteArticleLookupResult): Record<str
   };
 }
 
+function requireSimpleAnalysisAdmission(input: TradersLinkAiReadGenerationInput): void {
+  if (input.analysisFormat === "simple" && !input.ownerReviewRequired && input.resultDestination !== "company_owner") {
+    throw new Error("Simple analysis requires owner review.");
+  }
+}
+
 function buildRequestBody(args: {
   model: string;
   reasoningEffort: OpenAITradersLinkAiReadServiceOptions["reasoningEffort"];
@@ -2352,7 +2360,7 @@ function buildRequestBody(args: {
     ? Math.max(args.maxOutputTokens, 32_000)
     : args.maxOutputTokens;
   if (args.input.analysisFormat === "simple") {
-    if (!args.input.ownerReviewRequired) throw new Error("Simple analysis requires owner review.");
+    requireSimpleAnalysisAdmission(args.input);
     return { ...buildSimpleAnalysisTestRequest({
       marketPacket: simpleMarketPacket(args.input, args.dataAsOf),
       primaryCatalystResearch: compactResearch(args.input.research),
@@ -2620,7 +2628,7 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
   private async generateSingle(input: TradersLinkAiReadGenerationInput,
     attemptType: "primary" | "fallback", requestSequence: number): Promise<TradersLinkAiReadPayload> {
 
-    if (input.analysisFormat === "simple" && !input.ownerReviewRequired) throw new Error("Simple analysis requires owner review.");
+    requireSimpleAnalysisAdmission(input);
     const fallbackDataAsOf = input.dataAsOf ?? input.snapshot.timestamp;
     const referenceQuote = resolveTradersLinkAiReadReferenceQuote(
       input.priceAction,
