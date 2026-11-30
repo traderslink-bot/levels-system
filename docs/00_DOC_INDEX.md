@@ -48,3 +48,5 @@ This folder contains the full plan for the candle-based levels system, including
 34. `34_CODEX_EXECUTION_BRIEF_2026-04-23.md`
 35. `35_PROJECT_LEVEL_SUGGESTIONS_2026-04-23.md`
 36. `36_RUNTIME_HANDOFF_2026-04-25.md`
+
+[Company Details AI Analysis owner pilot](company-details-analysis-owner-pilot.md) covers the private generation path and focused tests.

@@ -13,6 +13,7 @@ export type TradersLinkAiReadCostTrigger =
   | "range_edge"
   | "boundary_cross"
   | "manual"
+  | "member_request"
   | "visibility_enabled";
 
 export type TradersLinkAiReadCostLedgerEntry = {

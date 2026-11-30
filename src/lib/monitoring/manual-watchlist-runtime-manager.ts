@@ -46,7 +46,8 @@ import { hasNewerLiveOvernightPrice, watchlistPriceFeedStatus } from "./watchlis
 import { LevelEngine } from "../levels/level-engine.js";
 import { resolveLevelRuntimeSettings } from "../levels/level-runtime-mode.js";
 import { WatchlistPotentialPathCorrections } from "./watchlist-potential-path-corrections.js";
-import { readAlpacaRuntimeTradeRevisions } from "../market-data/alpaca-runtime-providers.js";
+import { readAlpacaCompanyOvernightTrade, readAlpacaRuntimeTradeRevisions } from "../market-data/alpaca-runtime-providers.js";
+import { resolveStockLevelsReferencePrice } from "../../runtime/stock-levels-reference-price.js";
 import { generateWithCurrentAlpacaHistory } from "../../runtime/corrected-levels-history.js";
 import type { FinalLevelZone, LevelEngineOutput } from "../levels/level-types.js";
 import { buildSpecialLevelCandidates } from "../levels/special-level-builder.js";
@@ -4061,23 +4062,24 @@ export class ManualWatchlistRuntimeManager {
   private async buildTradersLinkAiReadPriceActionContext(
     symbolInput: string,
     dataAsOf: number,
+    personal?: { output: LevelEngineOutput; seriesMap: Record<CandleTimeframe, CandleProviderResponse> },
   ): Promise<TradersLinkAiReadPriceActionContext> {
     const symbol = normalizeSymbol(symbolInput);
-    const storedSeries = this.chartThesisSeriesMapBySymbol.get(symbol);
+    const storedSeries = personal?.seriesMap ?? this.chartThesisSeriesMapBySymbol.get(symbol);
     let oneMinuteCandles: Candle[] = [];
     let intradayCandles = normalizePullbackCandles(
-      this.technicalContextCandleStore.getCandles(symbol),
+      personal ? personal.seriesMap["5m"].candles : this.technicalContextCandleStore.getCandles(symbol),
     );
     let dailyCandles = normalizePullbackCandles(storedSeries?.daily.candles ?? []);
     let fourHourCandles = normalizePullbackCandles(storedSeries?.["4h"].candles ?? []);
-    let source = this.technicalContextProviderBySymbol.get(symbol) ?? "runtime raw OHLCV";
+    let source = (personal ? personal.seriesMap["5m"].provider : this.technicalContextProviderBySymbol.get(symbol)) ?? "runtime raw OHLCV";
     let recentIntradayProvider = source;
     const service = this.options.recentIntradayCandleFetchService;
     const moomooCandleLoader = this.options.tradersLinkAiReadMoomooCandleLoader;
     const historicalLoader = this.options.tradersLinkAiReadHistoricalCandleLoader;
     const fetchAsOf = Math.max(dataAsOf, this.options.now?.() ?? Date.now());
     const historicalCoverageRequirement = resolveTradersLinkAiReadHistoricalCoverageRequirement(
-      this.options.levelStore.getLevels(symbol),
+      personal?.output ?? this.options.levelStore.getLevels(symbol),
       fetchAsOf,
     );
 
@@ -4223,7 +4225,7 @@ export class ManualWatchlistRuntimeManager {
       }
     }
 
-    this.aiReadHistoricalHigh.set(symbol, {
+    if (!personal) this.aiReadHistoricalHigh.set(symbol, {
       date: newYorkDateKeyForTimestamp(fetchAsOf), high: availablePriorHigh(dailyCandles, fetchAsOf),
     });
     return {
@@ -4234,7 +4236,7 @@ export class ManualWatchlistRuntimeManager {
       intradayCandles,
       dailyCandles,
       fourHourCandles,
-      levelsOutput: this.options.levelStore.getLevels(symbol) ?? undefined,
+      levelsOutput: personal?.output ?? this.options.levelStore.getLevels(symbol) ?? undefined,
       levelsSnapshotCutoff: dataAsOf,
       historicalCoverageRequirement,
     };
@@ -4588,35 +4590,7 @@ export class ManualWatchlistRuntimeManager {
     this.cancellableAnalysis.set(symbol, { runId, startedAt: Date.now(), controller: cancellation });
     try {
       const priceActionPromise = preparedPriceAction ? Promise.resolve(preparedPriceAction) : this.buildTradersLinkAiReadPriceActionContext(symbol, dataAsOf);
-      const targetSessionDate = newYorkDateKeyForTimestamp(dataAsOf);
-      const emptyResearch = { ticker: symbol, businessDays: 5, count: 0, articles: [] };
-      const officialSource = targetSessionDate
-        ? await (this.options.officialWatchlistArticleSourceLookup ?? lookupOfficialWatchlistArticleSource)({
-            symbol,
-            targetSessionDate,
-            referenceTimeMs: dataAsOf,
-          })
-        : { status: "lookup_unavailable" as const, error: "invalid_target_session_date", research: emptyResearch };
-      let research = officialSource.research;
-      if (officialSource.status === "no_eligible_article") {
-        try {
-          research = await applyStockTitanRssFallback({
-            localResearch: research,
-            symbol,
-            referenceTimeMs: dataAsOf,
-            authorizedBy: "no_eligible_article",
-            lookup: this.options.stockTitanCatalystFeedLookup,
-          });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          console.warn(
-            `[TradersLinkAiRead] StockTitan fallback failed for ${symbol}: ${message}`,
-          );
-        }
-      } else if (officialSource.status === "lookup_unavailable") {
-        console.warn(`[TradersLinkAiRead] Canonical article lookup unavailable for ${symbol}: ${officialSource.error}`);
-      }
-      research = { ...research, officialArticleSourceStatus: officialSource.status };
+      const research = await this.researchForAnalysis(symbol, dataAsOf);
 
       let priceAction: TradersLinkAiReadPriceActionContext;
       try {
@@ -5479,6 +5453,97 @@ export class ManualWatchlistRuntimeManager {
     const review = await this.approveTradersLinkAiReadForWebsite(input);
     if (!review?.approved) throw new Error("Publication approval is unavailable.");
     return this.publishApprovedTradersLinkAiReadToDiscord({ symbol: input.symbol, cycleId: input.cycleId, approvalRevision: review.approved.revision });
+  }
+
+  private async researchForAnalysis(symbol: string, dataAsOf: number) {
+    const targetSessionDate = newYorkDateKeyForTimestamp(dataAsOf);
+    const emptyResearch = { ticker: symbol, businessDays: 5, count: 0, articles: [] };
+    const officialSource = targetSessionDate
+      ? await (this.options.officialWatchlistArticleSourceLookup ?? lookupOfficialWatchlistArticleSource)({
+          symbol,
+          targetSessionDate,
+          referenceTimeMs: dataAsOf,
+        })
+      : {
+          status: "lookup_unavailable" as const,
+          error: "invalid_target_session_date",
+          research: emptyResearch,
+        };
+    let research = officialSource.research;
+    if (officialSource.status === "no_eligible_article") {
+      try {
+        research = await applyStockTitanRssFallback({
+          localResearch: research,
+          symbol,
+          referenceTimeMs: dataAsOf,
+          authorizedBy: "no_eligible_article",
+          lookup: this.options.stockTitanCatalystFeedLookup,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[TradersLinkAiRead] StockTitan fallback failed for ${symbol}: ${message}`);
+      }
+    } else if (officialSource.status === "lookup_unavailable") {
+      console.warn(
+        `[TradersLinkAiRead] Canonical article lookup unavailable for ${symbol}: ${officialSource.error}`,
+      );
+    }
+    return { ...research, officialArticleSourceStatus: officialSource.status };
+  }
+
+  /** A member request has its own result. Only the official workflow changes review or publication state. */
+  async generateMemberAnalysis(
+    symbol: string,
+    activation: string,
+    jobId: string,
+  ): Promise<TradersLinkAiReadPayload> {
+    const eligible = () =>
+      this.getTradersLinkAiReadGenerationAvailability(undefined, { requestedTrigger: "manual" }).allowed &&
+      this.getTradersLinkAiReadDailyCostBudgetStatus().canStartRequest;
+    const service = this.options.tradersLinkAiReadService;
+    if (activation !== "company" || !service || !eligible()) throw new Error("Analysis unavailable.");
+    const resumeAfter = overnightResumeAfter(this.options.now?.() ?? Date.now());
+    const overnight =
+      resumeAfter && this.options.overnightLivePricesEnabled?.()
+        ? await readAlpacaCompanyOvernightTrade(symbol, resumeAfter).catch(() => null)
+        : null;
+    const quote = overnight ?? (await resolveStockLevelsReferencePrice(symbol, fetch, "same_session_trade"));
+    if (!quote) throw new Error("No reference trade available.");
+    const history = this.options.correctionHistory ?? this.options.candleFetchService;
+    const levels = await generateWithCurrentAlpacaHistory({
+      symbol,
+      history,
+      generate: (historicalFetchService) =>
+        this.generateLevelsWithWatchlistConfiguration({
+          symbol,
+          referencePriceOverride: quote.price,
+          historicalFetchService,
+        }),
+    });
+    const packet = {
+      dataAsOf: quote.asOf,
+      snapshot: buildLevelSnapshotPayloadFromEngineOutput({
+        symbol,
+        output: levels.output,
+        currentPrice: quote.price,
+        timestamp: quote.asOf,
+      }),
+      priceAction: await this.buildTradersLinkAiReadPriceActionContext(symbol, quote.asOf, levels),
+    };
+    const research = await this.researchForAnalysis(symbol, packet.dataAsOf);
+    if (!eligible()) throw new Error("Analysis unavailable.");
+    return service.generate({
+      snapshot: packet.snapshot,
+      priceAction: packet.priceAction,
+      dataAsOf: packet.dataAsOf,
+      research,
+      analysisFormat: this.analysisFormat,
+      generationId: jobId,
+      canStartFallback: eligible,
+      onAttempt: (attempt) => {
+        this.options.tradersLinkAiReadCostLedger?.recordAttempt({ attempt, trigger: "member_request" });
+      },
+    });
   }
 
   /**

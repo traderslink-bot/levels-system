@@ -71,6 +71,27 @@ export async function readAlpacaRuntimeReferencePrice(symbol: string, options: A
   } catch { return null; }
 }
 
+/** Current overnight session only, using the actual trade clock. */
+export async function readAlpacaCompanyOvernightTrade(
+  symbol: string,
+  resumeAfter: number,
+  options: AdapterOptions = {},
+) {
+  const gateway = new RuntimeGateway(options);
+  const data = await gateway.get("overnight", new URLSearchParams({ symbol }));
+  const trade = data.feed === "boats" ? data.trade : null;
+  const asOf = Date.parse(trade?.t ?? "");
+  return typeof trade?.p === "number" &&
+    Number.isFinite(trade.p) &&
+    trade.p > 0 &&
+    Number.isSafeInteger(asOf) &&
+    asOf >= resumeAfter - 8 * 3600_000 &&
+    asOf < resumeAfter &&
+    asOf <= gateway.now()
+    ? { price: trade.p, asOf }
+    : null;
+}
+
 export class AlpacaRuntimeHistoricalProvider {
   readonly providerName = "alpaca" as const;
   private readonly gateway: RuntimeGateway;

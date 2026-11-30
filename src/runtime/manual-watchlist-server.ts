@@ -1,3 +1,4 @@
+import { MemberAnalysisExecutor } from "./member-analysis-executor.js";
 import { WATCHLIST_MARKET_DATA_PROFILES, watchlistProviderRolesMatch, identifyWatchlistMarketDataProfile, WatchlistMarketDataProfileGate, WatchlistProfileChangeError } from "./watchlist-market-data-profile.js";
 import { upcomingTopWatchesGroup } from "../lib/monitoring/top-watches-calendar.js";
 import { getUsEquityTradingDay as topWatchesTradingDay } from "../lib/market-data/us-equity-exchange-calendar.js";
@@ -1160,6 +1161,7 @@ async function main(): Promise<void> {
       persisted: !saved || watchlistProviderRolesMatch(roles, saved),
       changing: profileGate.busy };
   };
+  const memberAnalyses = new MemberAnalysisExecutor((symbol, activation, id) => manager.generateMemberAnalysis(symbol,activation,id));
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", `http://${LOCAL_BIND_HOST}`);
 
@@ -1173,6 +1175,42 @@ async function main(): Promise<void> {
 
     if (isRailwayRuntime && !requestHasRuntimeAccess(request, runtimeAccessToken!)) {
       sendJson(response, 401, { error: "Runtime access token required." });
+      return;
+    }
+
+    if (url.pathname === "/api/runtime/member-analysis") {
+      if (!runtimeAccessToken || !requestHasRuntimeAccess(request, runtimeAccessToken)) {
+        sendJson(response, 401, { error: "Unauthorized." });
+        return;
+      }
+      response.setHeader("Cache-Control", "private, no-store");
+      const id = url.searchParams.get("id") ?? "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+        sendJson(response, 400, { error: "Invalid request." });
+        return;
+      }
+      if (request.method === "GET") {
+        sendJson(response, 200, memberAnalyses.lookup(id));
+        return;
+      }
+      if (request.method !== "POST") {
+        sendJson(response, 405, { error: "Method not allowed." });
+        return;
+      }
+      try {
+        const b = (await readJsonBody(request, 2048)) as Record<string, unknown>;
+        if (
+          typeof b.symbol !== "string" ||
+          !/^[A-Z][A-Z0-9.-]{0,14}$/.test(b.symbol) ||
+          b.activation !== "company" ||
+          typeof b.boot !== "string" ||
+          typeof b.dispatchedAt !== "number"
+        )
+          throw new Error();
+        sendJson(response, 200, memberAnalyses.start(id, b.symbol, b.activation, b.boot, b.dispatchedAt));
+      } catch {
+        sendJson(response, 409, { error: "Member analysis request unavailable." });
+      }
       return;
     }
 
