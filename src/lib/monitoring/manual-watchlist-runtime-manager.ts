@@ -5539,6 +5539,7 @@ export class ManualWatchlistRuntimeManager {
       research,
       analysisFormat: this.analysisFormat,
       generationId: jobId,
+      resultDestination: "company_owner",
       canStartFallback: eligible,
       onAttempt: (attempt) => {
         this.options.tradersLinkAiReadCostLedger?.recordAttempt({ attempt, trigger: "member_request" });

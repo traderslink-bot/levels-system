@@ -45,7 +45,7 @@ test("new process refuses a request addressed to the old runtime; a failed gener
   assert.equal(calls, 1);
 });
 
-test("Company generation honors session and budget, uses configured format and records the attempt without Watchlist publication", async (t) => {
+test("Company generation honors session and budget, uses the current Admin Watchlist format and records the attempt without Watchlist publication", async (t) => {
   const { ManualWatchlistRuntimeManager } =
     await import("../lib/monitoring/manual-watchlist-runtime-manager.js");
   const now = Date.UTC(2026, 10, 30, 15, 0),

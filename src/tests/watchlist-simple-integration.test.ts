@@ -131,3 +131,37 @@ test("incomplete simple output does not send a retry",async()=>{
     research:{ticker:"TGHL",businessDays:5,count:0,articles:[]}}),/incomplete/);
   assert.equal(calls,1);
 });
+
+test("Company Details owner can generate an off-list simple read through the real AI service", async (t) => {
+  t.mock.method(Date, "now", () => DATA_AS_OF);
+  t.mock.method(globalThis, "fetch", async (url: RequestInfo | URL) => {
+    assert.equal(new URL(String(url)).hostname, "query1.finance.yahoo.com");
+    return Response.json({ chart: { result: [{ meta: {
+      symbol: "TGHL", regularMarketPrice: 1.36, regularMarketTime: DATA_AS_OF / 1000,
+    } }] } });
+  });
+  let providerCalls = 0;
+  const service = new OpenAITradersLinkAiReadService({
+    apiKey: "test-only",
+    fetchImpl: async (_url, options) => {
+      providerCalls++;
+      const body = JSON.parse(String(options?.body));
+      assert.equal(typeof JSON.parse(body.input[1].content[0].text).marketPacket.priceAction.recentFiveMinuteBars[0].high, "number");
+      return Response.json({ status: "completed", output_text: JSON.stringify(simple) });
+    },
+  });
+  const manager = {
+    options: { tradersLinkAiReadService: service, candleFetchService: { getProviderName: () => "yahoo" } },
+    analysisFormat: "simple",
+    getTradersLinkAiReadGenerationAvailability: () => ({ allowed: true }),
+    getTradersLinkAiReadDailyCostBudgetStatus: () => ({ canStartRequest: true }),
+    generateLevelsWithWatchlistConfiguration: async () => ({ output: null, seriesMap: {} }),
+    buildTradersLinkAiReadPriceActionContext: async () => priceAction(),
+    researchForAnalysis: async () => ({ ticker: "TGHL", businessDays: 5, count: 0, articles: [] }),
+  } as unknown as ManualWatchlistRuntimeManager;
+  const result = await ManualWatchlistRuntimeManager.prototype.generateMemberAnalysis.call(manager, "TGHL", "company", "owner-job");
+  assert.equal(result.analysisFormat, "simple");
+  assert.equal(result.generationId, "owner-job");
+  assert.equal(result.simpleAnalysis?.upside[0]?.high, 1.6);
+  assert.equal(providerCalls, 1);
+});
