@@ -7,10 +7,11 @@ test("lost acknowledgements and repeated starts share one generation even for an
   let calls = 0,
     clock = 1000000;
   const read = { symbol: "OFFL" } as TradersLinkAiReadPayload;
+  const packet = { symbol: "OFFL", generationId: "example", data: "{}" };
   const e = new MemberAnalysisExecutor(
     async () => {
       calls++;
-      return read;
+      return { read, packet };
     },
     () => clock,
   );
@@ -20,7 +21,7 @@ test("lost acknowledgements and repeated starts share one generation even for an
   assert.equal(e.start(id, "OFFL", "company", e.boot, clock).status, "running");
   assert.throws(() => e.start(id, "DIFF", "company", e.boot, clock));
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(e.lookup(id), { boot: e.boot, status: "succeeded", read });
+  assert.deepEqual(e.lookup(id), { boot: e.boot, status: "succeeded", read, packet });
   assert.equal(e.start(id, "OFFL", "company", e.boot, clock).status, "succeeded");
   clock += 3600001;
   assert.equal(e.lookup(id).status, "unknown");
@@ -71,6 +72,7 @@ test("Company generation honors session and budget, uses the current Admin Watch
           analysisFormat: string;
           generationId: string;
           snapshot: { currentPrice: number };
+          onMemberMarketData: (data: string) => void;
           onAttempt: (attempt: unknown) => void;
           canStartFallback: () => boolean;
         }) => {
@@ -83,6 +85,7 @@ test("Company generation honors session and budget, uses the current Admin Watch
               input.canStartFallback(),
             ],
           });
+          input.onMemberMarketData("{}");
           input.onAttempt({ status: "success" });
           return { symbol };
         },
@@ -141,4 +144,39 @@ test("an overnight reference uses the actual trade timestamp and rejects a previ
   });
   tradeTime -= 12 * 3600000;
   assert.equal(await readAlpacaCompanyOvernightTrade("OFFL", resume, opts), null);
+});
+
+
+test("the previous package is bound to the first dispatch and a retry cannot alter it", async () => {
+  const data = '{"marketPacket":{"price":4}}';
+  const calls: Array<string | undefined> = [];
+  const e = new MemberAnalysisExecutor(async (symbol, _activation, generationId, previous) => {
+    calls.push(previous);
+    return { read: { symbol } as TradersLinkAiReadPayload, packet: { symbol, generationId, data } };
+  });
+  const at = Date.now();
+  e.start("job", "OFFL", "company", e.boot, at, data, "first");
+  e.start("job", "OFFL", "company", e.boot, at, data, "first");
+  assert.throws(() => e.start("job", "OFFL", "company", e.boot, at, "{}", "first"));
+  assert.throws(() => e.start("job", "OFFL", "company", e.boot, at, data, "different"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [data]);
+});
+
+test("the model receives current and previous data separately and retains only the current package", async () => {
+  const { attachMemberAnalysisMarketData } = await import("../lib/ai/traderslink-ai-read-service.js");
+  const current = JSON.stringify({ marketPacket: { price: 5 }, primaryCatalystResearch: [] });
+  const prior = JSON.stringify({ marketPacket: { price: 4 }, primaryCatalystResearch: [] });
+  const body = () => ({ input: [{ role: "developer", content: [{ type: "input_text", text: "Generate analysis." }] },
+    { role: "user", content: [{ type: "input_text", text: current }] }] });
+  const first = body();
+  let retained = "";
+  const onMemberMarketData = (value: string) => { retained = value; };
+  attachMemberAnalysisMarketData(first, { resultDestination: "company_owner", onMemberMarketData }, "");
+  assert.equal(first.input.length, 2);
+  const refresh = body();
+  attachMemberAnalysisMarketData(refresh, { resultDestination: "company_owner", onMemberMarketData, previousMemberMarketData: prior }, "");
+  assert.equal(refresh.input[1].content[0].text, current);
+  assert.deepEqual(JSON.parse(refresh.input[2].content[0].text), { previousDataPackage: JSON.parse(prior) });
+  assert.equal(retained, current);
 });

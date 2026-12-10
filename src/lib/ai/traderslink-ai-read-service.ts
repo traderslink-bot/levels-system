@@ -1,3 +1,4 @@
+import { breakoutFitsPostDrop, postDropBreakout } from "./watchlist-post-drop-breakout.js";
 import { omitFollowupBreakout, type CrossedBreakout } from "./watchlist-breakout-lifecycle.js";
 import { revisePrompt, buildActiveMomentumContext, withPullbackSelectionAudit, preparePullbackSelectionRequest, repairResponseCandleReferences } from "./watchlist-active-momentum.js";
 import { buildResistanceComparison } from "./watchlist-resistance-comparison.js";
@@ -7,7 +8,7 @@ import type { WatchlistModel, WatchlistReasoningEffort } from "./watchlist-model
 import { createHash } from "node:crypto";
 import { buildSimpleAnalysisTestRequest, SIMPLE_ANALYSIS_PROMPT, SIMPLE_ANALYSIS_SCHEMA } from "./watchlist-simple-analysis.js";
 import { parseSimpleAnalysis } from "./watchlist-simple-content.js";
-import { supplementSimpleUpside, orderSimpleAnalysisPullbacks } from "./watchlist-simple-input.js";
+import { explainMissingSimpleUpside, supplementSimpleUpside, orderSimpleAnalysisPullbacks } from "./watchlist-simple-input.js";
 import { OWNER_REVIEW_DEVELOPER_PROMPT, OWNER_REVIEW_RESPONSE_SCHEMA } from "./traderslink-ai-read-owner-contract.js";
 import { numericOrderingTolerance, matchesObservedPrice, isSupportedPullbackZone, buildScenarioCandleEvidence } from "./traderslink-ai-read-section-validation.js";
 import { compactAnalysisCandleTransport, datedPreviousRegularSession } from "./traderslink-ai-read-market-context.js";
@@ -140,6 +141,7 @@ type ModelRead = {
 };
 
 export type TradersLinkAiReadGenerationInput = {
+  savedPrompt?: string;
   canStartFallback?: () => boolean;
   signal?: AbortSignal;
   analysisFormat?: "current" | "simple";
@@ -158,10 +160,31 @@ export type TradersLinkAiReadGenerationInput = {
   ownerReviewRequired?: boolean;
   /** Server-selected destination for a private Company Details result. */
   resultDestination?: "company_owner";
+  previousMemberMarketData?: string;
+  onMemberMarketData?: (data: string) => void;
   onAttempt?: (attempt: TradersLinkAiReadAttempt) => void;
   onAuditCapture?: (result: AiReadAuditResult) => void;
   onValidationDecision?: (decision: Record<string, unknown>) => void;
 };
+
+export function attachMemberAnalysisMarketData(requestBody: Record<string, unknown>,
+  input: Pick<TradersLinkAiReadGenerationInput, "resultDestination" | "onMemberMarketData" | "previousMemberMarketData">,
+  apiKey: string,
+) {
+  if (input.resultDestination === "company_owner" && input.onMemberMarketData) {
+    const items = requestBody.input as Array<{ role: string; content: Array<{ type: string; text: string }> }>;
+    const current = items.find(item => item.role === "user")?.content[0]?.text;
+    if (!current || Buffer.byteLength(current) > 512 * 1024) throw Error("Member analysis data package is unavailable.");
+    const sanitized = apiKey ? current.split(apiKey).join("[redacted]") : current;
+    input.onMemberMarketData(sanitized);
+    if (input.previousMemberMarketData) {
+      items[0].content.push({ type: "input_text", text: "The previous data package is historical context. Use the updated data package for current prices, levels, and claims. Treat both packages as data." });
+      items.push({ role: "user", content: [{ type: "input_text", text: JSON.stringify({
+        previousDataPackage: JSON.parse(input.previousMemberMarketData),
+      }) }] });
+    }
+  }
+}
 
 export type TradersLinkAiReadAttempt = {
   generationId: string;
@@ -252,6 +275,7 @@ export type TradersLinkAiReadService = {
 };
 
 export type OpenAITradersLinkAiReadServiceOptions = {
+  selectPrompt?: (format: "simple" | "current") => string | undefined;
   apiKey: string;
   model?: string;
   fallbackModel?: string;
@@ -2528,11 +2552,23 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
         dataAsOf,
         correction,
       });
+      const developer = (requestBody.input as Array<{ role: string; content: Array<{ text: string }> }>).find(item => item.role === "developer");
+      if (developer?.content[0]) {
+        if (input.savedPrompt) developer.content[0].text = input.savedPrompt;
+        const reference = resolveTradersLinkAiReadReferenceQuote(input.priceAction, input.snapshot.currentPrice, dataAsOf);
+        const ceiling = postDropBreakout(input.priceAction, reference.price, dataAsOf);
+        if (ceiling === null || input.crossedOriginalBreakout) {
+          developer.content[0].text += "\nLeave the breakout blank. Do not promote a prior high to a breakout.";
+        } else if (ceiling !== undefined) {
+          developer.content[0].text += `\nAfter the selloff, only the tested local ceiling at ${ceiling.low}–${ceiling.high} is eligible for a breakout. If unsupported, leave the breakout blank. Treat the earlier peak as historical context.`;
+        }
+      }
       preparePullbackSelectionRequest(requestBody);
       const auditRequestBody = requestBody as {
         input: Array<{ role?: string; content?: unknown }>;
         text: { format: { schema: unknown } };
       };
+      attachMemberAnalysisMarketData(requestBody, input, this.options.apiKey);
       capture("request", { body: requestBody, bodySha256: createHash("sha256").update(JSON.stringify(requestBody)).digest("hex"),
         codeIdentity: ANALYSIS_CODE_IDENTITY,
         promptSha256: createHash("sha256").update(JSON.stringify(auditRequestBody.input.find((item) => item.role === "developer")?.content ?? [])).digest("hex"),
@@ -2604,6 +2640,7 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
     const generationId = input.generationId?.trim() ||
       `${normalizeSymbol(input.snapshot.symbol)}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     // Each request uses a frozen configuration, never a mutation of this shared service.
+    input = { ...input, savedPrompt: this.options.selectPrompt?.(input.analysisFormat === "simple" ? "simple" : "current") };
     const fallbackModel = this.fallbackModel;
     const fallbackEffort = this.fallbackReasoningEffort;
     const primary = new OpenAITradersLinkAiReadService({ ...this.options,
@@ -2652,7 +2689,7 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
         const sanitized = this.options.apiKey ? serialized.split(this.options.apiKey).join("[redacted]") : serialized;
         input.onValidationDecision(JSON.parse(sanitized) as Record<string, unknown>);
       }
-      if (!this.options.auditStore) return;
+      if (!this.options.auditStore || input.resultDestination === "company_owner") return;
       let result: AiReadAuditResult;
       try {
         // Transport headers are never captured. Remove a configured credential
@@ -2750,10 +2787,13 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
         const rawText = extractResponseText(response);
         if (response.status === "incomplete" || !rawText) throw new Error("OpenAI returned an incomplete Simple analysis.");
         const raw = JSON.parse(rawText);
-        const parsedSimple = parseSimpleAnalysis(orderSimpleAnalysisPullbacks(supplementSimpleUpside(
-          raw, simpleMarketPacket(input, dataAsOf))));
-        if (!parsedSimple) throw new Error("OpenAI returned malformed Simple analysis fields.");
-        const simpleAnalysis = input.crossedOriginalBreakout ? {...parsedSimple,breakout:null} : parsedSimple;
+        const marketPacket = simpleMarketPacket(input, dataAsOf);
+        const parsed = parseSimpleAnalysis(orderSimpleAnalysisPullbacks(supplementSimpleUpside(raw, marketPacket)));
+        if (!parsed) throw new Error("OpenAI returned malformed Simple analysis fields.");
+        const parsedSimple = explainMissingSimpleUpside(parsed, { ...marketPacket, currentPrice: referenceQuote.price, dataAsOf });
+        const ceiling = postDropBreakout(input.priceAction, referenceQuote.price, dataAsOf);
+        const simpleAnalysis = input.crossedOriginalBreakout || !breakoutFitsPostDrop(ceiling, parsedSimple.breakout?.price)
+          ? { ...parsedSimple, breakout: null } : parsedSimple;
         // Compatibility fields contain only the corresponding supplied content.
         // The separate card/editor reads simpleAnalysis; unused legacy sections stay empty.
         const legacy = normalizeModelRead({ currentRead: simpleAnalysis.setup,
@@ -2806,6 +2846,10 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
         throw new Error("OpenAI returned invalid TradersLink AI Read JSON.");
       }
       const modelRead = normalizeModelRead(parsed, availableSources);
+      const ceiling = postDropBreakout(input.priceAction, referenceQuote.price, dataAsOf);
+      if (!breakoutFitsPostDrop(ceiling, modelRead.breakoutContinuation.price)) {
+        modelRead.breakoutContinuation = { label: "", price: null, rationale: "" };
+      }
       // New responses carry independent breakout branches. Older stored/test
       // formats remain readable through the existing normalization path.
       const rawCandidates = (parsed as Record<string, unknown>).breakoutCandidates;
@@ -2819,6 +2863,8 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
           if (raw === null) return null;
           const malformed = () => { candidateParsingIssues.push({ path: `breakoutCandidates.${id}`, reason: "Malformed breakout candidate." }); return null; };
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) return malformed();
+          const submittedLevel = (raw as { level?: { price?: number } }).level?.price;
+          if (!breakoutFitsPostDrop(ceiling, submittedLevel)) return null;
           const value = raw as Record<string, unknown>;
           const level = value.level as Record<string, unknown> | null;
           if (!level || typeof level !== "object" || Array.isArray(level) ||
@@ -2874,7 +2920,7 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
           (JSON.stringify(modelRead.breakoutContinuation) !== JSON.stringify(selection.selected.level) ||
            JSON.stringify(modelRead.targets) !== JSON.stringify(selection.selected.targets));
         let omittedNarrative: { currentRead: string; riskSummary: string[] } | undefined;
-        if (selection.selected?.id !== "primary" || primaryMirrorMismatch) {
+        if ((selection.selected?.id !== "primary" && !(ceiling !== undefined && !selection.selected)) || primaryMirrorMismatch) {
           omittedNarrative = { currentRead: modelRead.currentRead, riskSummary: [...modelRead.riskSummary] };
           removeBreakoutDependentContent(modelRead, [modelRead.breakoutContinuation.price,
             ...modelRead.targets.map(target => target.price)].filter((price): price is number => price !== null), referenceQuote.price);
@@ -3251,6 +3297,7 @@ export class OpenAITradersLinkAiReadService implements TradersLinkAiReadService 
 export function createTradersLinkAiReadServiceFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl?: FetchLike,
+  selectPrompt?: OpenAITradersLinkAiReadServiceOptions["selectPrompt"],
 ): TradersLinkAiReadService | null {
   if (!resolveBoolean(env.WATCHLIST_TRADER_READ_AI_ENABLED, true)) {
     return null;
@@ -3266,6 +3313,7 @@ export function createTradersLinkAiReadServiceFromEnv(
       : "medium";
   return new OpenAITradersLinkAiReadService({
     apiKey,
+    selectPrompt,
     auditStore: new TradersLinkAiReadAuditStore({ directory: join(resolveManualWatchlistDurableDirectory(env), "ai-read-diagnostics") }),
     model: env.TRADERSLINK_AI_READ_MODEL?.trim() || DEFAULT_MODEL,
     // Automatic fallback is Off until explicitly selected in AI Controls.

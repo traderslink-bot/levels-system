@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -219,4 +219,50 @@ test("only confirmed rejections unlock a chunk retry with the same delivery iden
   assert.equal(retry.content, "approved");
   restarted.acknowledgeDiscordChunk("cycle", 6, 3, 0, { messageId: "12345678901234567", channelId: "23456789012345678" });
   assert.throws(() => restarted.rejectDiscordChunk("cycle", 7, 3, 0, 403), /not awaiting/);
+});
+
+test("removed ticker storage exports all refreshes and preserves active ticker archives", () => {
+  const { store } = setup();
+  store.begin("first-run", "PDSB", true, "owner");
+  store.saveDraft({ cycleId: "first-run", actor: "owner", expectedHead: 1,
+    generationId: "original", payload });
+  store.saveDraft({ cycleId: "first-run", actor: "owner", expectedHead: 2,
+    generationId: "refresh", payload: { ...payload, currentRead: "First refresh" } });
+  store.begin("second-run", "PDSB", true, "owner");
+  store.saveDraft({ cycleId: "second-run", actor: "owner", expectedHead: 1,
+    generationId: "second", payload });
+  store.begin("active-run", "TEST", true, "owner");
+  const images = store.imageDirectory("first-run");
+  mkdirSync(images);
+  writeFileSync(join(images, "analysis-images-1.json"), "saved image");
+  const isProtected = (symbol: string) => symbol === "TEST";
+  const listing = store.listStoredAnalyses(isProtected, 0);
+  assert.equal(listing.count, 1);
+  assert.ok(listing.bytes > listing.removedBytes);
+  assert.equal(listing.bytes - listing.analysisBytes, Buffer.byteLength("saved image"));
+  const row = listing.tickers[0]!;
+  assert.equal(row.symbol, "PDSB");
+  assert.equal(row.cycles, 2);
+  assert.deepEqual(store.exportStoredAnalyses("PDSB").flatMap(cycle => cycle.events.flatMap(event =>
+    event.body.kind === "original" ? [event.body.generationId] : [])), ["original", "refresh", "second"]);
+  assert.equal(store.deleteStoredAnalyses("PDSB", row.revision, () => true), false);
+  assert.equal(store.deleteStoredAnalyses("PDSB", "stale", isProtected), false);
+  assert.equal(store.deleteStoredAnalyses("PDSB", row.revision, isProtected), true);
+  assert.equal(store.read("first-run"), null);
+  assert.equal(store.read("second-run"), null);
+  assert.ok(store.read("active-run"));
+  assert.equal(store.listStoredAnalyses(isProtected, 0).bytes, listing.bytes - row.bytes);
+});
+
+test("pending generation prevents deleting a removed ticker archive", () => {
+  const { store } = setup();
+  store.begin("pending", "PDSB", true, "owner");
+  const generation = { generationId: "refresh", runId: "run", trigger: "manual", model: "fixture", dataAsOf: 123 };
+  store.recordGeneration("pending", { ...generation, status: "started" });
+  const inactive = () => false;
+  const row = store.listStoredAnalyses(inactive, 0).tickers[0]!;
+  assert.equal(store.deleteStoredAnalyses("PDSB", row.revision, inactive), false);
+  store.recordGeneration("pending", { ...generation, status: "failed" });
+  assert.equal(store.deleteStoredAnalyses("PDSB", row.revision, inactive), false);
+  assert.equal(store.deleteStoredAnalyses("PDSB", store.listStoredAnalyses(inactive, 0).tickers[0]!.revision, inactive), true);
 });

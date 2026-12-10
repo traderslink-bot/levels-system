@@ -1,3 +1,4 @@
+import { watchlistPostUploadFiles, type WatchlistPostAttachments } from "./watchlist-post-attachments.js";
 import { applyDiscordOwnerText } from "./watchlist-discord-owner-text.js";
 import { CategoryMoveStore } from "./watchlist-category-move-store.js";
 import { advanceCategoryMove, newCategoryMove, type MoveReceipt } from "./watchlist-category-move-state.js";
@@ -11,7 +12,7 @@ import type { ReviewState } from "../ai/traderslink-ai-read-review-store.js";
 
 type Entry={active:boolean;activatedAt?:number;watchlistGroup?:string;publicationReview?:{cycleId?:string}};
 type Ports={additionalReceipts?:(symbol:string,cycleId:string,group:string)=>MoveReceipt[];entry:(symbol:string)=>Entry|undefined;review:(symbol:string)=>ReviewState|null;place:(symbol:string,group:string)=>Promise<unknown>;
- send:(input:{symbol:string;watchlistGroup:string;content:string;deliveryKey:string;audience:{everyone:boolean;roles:string[]}})=>Promise<MoveReceipt>;
+ send:(input:{symbol:string;watchlistGroup:string;content:string;deliveryKey:string;attachments?:ReturnType<typeof watchlistPostUploadFiles>;audience:{everyone:boolean;roles:string[]}})=>Promise<MoveReceipt>;
  verify:(input:{symbol:string;watchlistGroup:string;content:string;deliveryKey:string},messageId:string,at:number)=>Promise<MoveReceipt>};
 const locks=new Map<string,Promise<unknown>>();
 export class CategoryMoveService{
@@ -40,14 +41,14 @@ export class CategoryMoveService{
  status(symbol:string){const entry=this.ports.entry(symbol),moves=this.store.read(symbol);return moves.map(move=>({id:move.id,symbol:move.symbol,cycleId:move.cycleId,to:move.to,createdAt:move.createdAt,placement:move.placement,destination:move.destination,notification:move.notification,notice:move.notice,
   current:Boolean(entry?.active&&moves.at(-1)?.id===move.id&&this.sameActivation(symbol,entry,move)&&(entry.watchlistGroup??'main')===move.to),
   retryAt:move.retryAt,cleanupFailed:move.cleanup.some(job=>job.state==='failed'),notify:move.notify,published:move.published,deleteSource:move.deleteSource===true,freeChat:move.freeChat===true,approvalRevision:move.approvalRevision}));}
- async execute(input:{symbol:string;id:string;to:string;notify:boolean;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;retryOnly?:boolean}){
+ async execute(input:{symbol:string;id:string;to:string;notify:boolean;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;attachments?:WatchlistPostAttachments;retryOnly?:boolean}){
   const symbol=input.symbol.trim().toUpperCase();
   if(input.to==='private')input={...input,notify:false,freeChat:false};
   const previous=locks.get(symbol)??Promise.resolve();
   const operation=previous.catch(()=>{}).then(()=>this.run({...input,symbol,retryOnly:input.retryOnly===true}));locks.set(symbol,operation);
   try{return await operation;}finally{if(locks.get(symbol)===operation)locks.delete(symbol);}
  }
- private async run(input:{symbol:string;id:string;to:string;notify:boolean;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;retryOnly?:boolean}){
+ private async run(input:{symbol:string;id:string;to:string;notify:boolean;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;attachments?:WatchlistPostAttachments;retryOnly?:boolean}){
   if(input.to!=='private')categoryMoveCopy(input.symbol,input.to); // Validate before changing placement.
   let move=this.store.get(input.symbol,input.id);
   const entry=this.ports.entry(input.symbol);
@@ -69,7 +70,7 @@ export class CategoryMoveService{
    const linked=buildWatchlistDiscordLinkMessage(input.symbol);
    const content=applyDiscordOwnerText(appendDiscordMentions(copy.title+'\n'+copy.body+linked.slice(linked.indexOf('\n\n')),audience),input.discordText);
    const oldMoves=this.store.read(input.symbol).filter(item=>item.cycleId===entry.publicationReview?.cycleId&&item.to===from&&item.destinationReceipt).map(item=>item.destinationReceipt!);
-   move={...newCategoryMove({id:input.id,symbol:input.symbol,cycleId:entry.publicationReview?.cycleId??input.id,from,to:input.to,content,createdAt:Date.now(),activationAt:entry.activatedAt,notify:input.notify,deleteSource:input.deleteSource===true,freeChat:input.notify&&input.freeChat===true,published:Boolean(approval)},[...sourceCategoryReceipts(review,from),...oldMoves,...(this.ports.additionalReceipts?.(input.symbol,entry.publicationReview?.cycleId??input.id,from)??[])]),actor:input.actor,audience,approvalRevision:approval?.revision??null};
+   move={...newCategoryMove({id:input.id,symbol:input.symbol,cycleId:entry.publicationReview?.cycleId??input.id,from,to:input.to,content,attachments:input.to!=="private"?input.attachments:undefined,createdAt:Date.now(),activationAt:entry.activatedAt,notify:input.notify,deleteSource:input.deleteSource===true,freeChat:input.notify&&input.freeChat===true,published:Boolean(approval)},[...sourceCategoryReceipts(review,from),...oldMoves,...(this.ports.additionalReceipts?.(input.symbol,entry.publicationReview?.cycleId??input.id,from)??[])]),actor:input.actor,audience,approvalRevision:approval?.revision??null};
    this.store.save(move);
   }
   const fixed=move;
@@ -80,7 +81,7 @@ export class CategoryMoveService{
   }
   const result=await advanceCategoryMove(move,{
    current,save:state=>this.store.save({...fixed,...state}),place:async()=>{await this.ports.place(fixed.symbol,fixed.to);},
-   send:()=>this.ports.send({symbol:fixed.symbol,watchlistGroup:fixed.to,content:fixed.content,deliveryKey:'category-move:'+fixed.id,audience:fixed.audience}),
+   send:()=>this.ports.send({symbol:fixed.symbol,watchlistGroup:fixed.to,content:fixed.content,deliveryKey:'category-move:'+fixed.id,audience:fixed.audience,attachments:watchlistPostUploadFiles(fixed.symbol,fixed.attachments)}),
    // This durable marker is consumed by the Platform's independent member outbox.
    notify:async()=>{},remove:deleteCategoryMoveMessage,
    definitelyNotSent:error=>error instanceof DiscordPreparationFailure||error instanceof DiscordConfirmedRejection,

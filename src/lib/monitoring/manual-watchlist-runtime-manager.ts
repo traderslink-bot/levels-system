@@ -1,3 +1,4 @@
+import { watchlistPostUploadFiles, type WatchlistPostAttachments } from "../alerts/watchlist-post-attachments.js";
 import { countReviewDelivery, emptyDeliveryCounts, latestSuccessfulAnalysis } from "./watchlist-operations-summary.js";
 import { inheritAcceptedInputOrigins } from "../market-data/accepted-input-origins.js";
 import { WatchlistBreakoutLifecycle, omitFollowupBreakout, publishedBreakoutPrice, type CrossedBreakout } from "../ai/watchlist-breakout-lifecycle.js";
@@ -23,7 +24,7 @@ import { publicationPreviewHash, renderApprovedAnalysisDiscord, attributeOwnerAp
 import { appendDiscordMentions, currentDiscordAudience } from "../alerts/watchlist-discord-mentions.js";
 import type { TradersLinkAiReadReviewStore } from "../ai/traderslink-ai-read-review-store.js";
 import { remainingGeneratedSectionOmissions } from "../ai/traderslink-ai-read-review-omissions.js";
-import type { AnalysisImage } from "../ai/watchlist-analysis-image.js";
+import { renderAnalysisImages, type AnalysisImage } from "../ai/watchlist-analysis-image.js";
 import { approvedAnalysisImages } from "../ai/watchlist-analysis-image-cache.js";
 import { isWatchlistPatchApproved, isWatchlistRemovalPatch, requiresInitialWatchlistReview, type WatchlistPublicationCheck } from "../ai/traderslink-ai-read-review-policy.js";
 import { buildWatchlistDiscordLinkMessage } from "../alerts/watchlist-discord-link-message.js";
@@ -5090,6 +5091,12 @@ export class ManualWatchlistRuntimeManager {
     return this.generateTradersLinkAiRead(symbol, true, "manual");
   }
 
+  isAnalysisStorageProtected(symbol: string): boolean {
+    const entry = this.watchlistStore.getEntry(symbol);
+    return Boolean(entry?.active || (entry?.lifecycle && entry.lifecycle !== "inactive") ||
+      this.pendingActivations.has(symbol) || this.aiReadInFlight.has(symbol));
+  }
+
   listTradersLinkAiReadHistory(symbolInput: string, after?: string) {
     const store = this.options.tradersLinkAiReadReviewStore;
     if (!store) throw new Error("Owner review storage is unavailable.");
@@ -5210,7 +5217,7 @@ export class ManualWatchlistRuntimeManager {
       publication, failureRecoveryVisible: this.failureRecoveryVisible, previewHash: publicationPreviewHash(publication) };
   }
 
-  async approveTradersLinkAiReadForWebsite(input: { symbol: string; cycleId: string; expectedHead: number; draftRevision: number; actor: string; previewHash?: string; notifyUsers?: boolean; discordText?: string }) {
+  async approveTradersLinkAiReadForWebsite(input: { symbol: string; cycleId: string; expectedHead: number; draftRevision: number; actor: string; previewHash?: string; notifyUsers?: boolean; discordText?: string; attachments?: WatchlistPostAttachments }) {
     const symbol = normalizeSymbol(input.symbol);
     if (this.watchlistStore.getEntry(symbol)?.watchlistGroup === "private") throw new Error("Move this ticker out of Private before publishing.");
     const entry = this.watchlistStore.getEntry(symbol);
@@ -5234,7 +5241,8 @@ export class ManualWatchlistRuntimeManager {
       frozen?.kind === "approve" && frozen.draftRevision === input.draftRevision && frozen.publication ? frozen.publication : {
       ...preview.publication,
       ...(preview.publication.analysisUpdateContext ? { analysisUpdateContext: { ...preview.publication.analysisUpdateContext, automatic: input.actor === "runtime:automatic-boundary" } } : {}),
-      analysisImageVersion: input.actor === "runtime:automatic-boundary" ? undefined : preview.publication.analysisImageVersion,
+      attachments: input.attachments,
+      analysisImageVersion: input.actor === "runtime:automatic-boundary" || input.attachments?.includeGenerated === false ? undefined : preview.publication.analysisImageVersion,
       discordChunks: attributeOwnerApprovedDiscord(preview.publication.discordChunks, input.actor).map((chunk,index)=>index===0?applyDiscordOwnerText(chunk,input.discordText):chunk),
       website: { ...preview.publication.website, watchlistGroup: entry.watchlistGroup,
         ...(!alreadyListed ? { firstPostedAt: this.options.now?.() ?? Date.now(), publicationPrice: this.publicationPrice(symbol), indicatorPublicationIdentity: watchlistIndicatorPublicationIdentity(entry.indicatorPublicationIdentity) } : {}),
@@ -5319,7 +5327,7 @@ export class ManualWatchlistRuntimeManager {
   getNotesPublication(symbol: string, id: string, actor: string) { return this.notesPublications().status(normalizeSymbol(symbol),id,actor); }
   sendNotesNotification(symbol: string, id: string, actor: string) { return this.notesPublications().send(normalizeSymbol(symbol),id,actor); }
 
-  async publishTickerWithoutAnalysis(input: { symbol: string; cycleId: string; expectedHead: number; actor: string; notifyUsers?: boolean; discordText?: string }) {
+  async publishTickerWithoutAnalysis(input: { symbol: string; cycleId: string; expectedHead: number; actor: string; notifyUsers?: boolean; discordText?: string; attachments?: WatchlistPostAttachments }) {
     const symbol = normalizeSymbol(input.symbol);
     if (this.watchlistStore.getEntry(symbol)?.watchlistGroup === "private") throw new Error("Move this ticker out of Private before publishing.");
     const entry = this.watchlistStore.getEntry(symbol);
@@ -5345,7 +5353,7 @@ export class ManualWatchlistRuntimeManager {
     const audience = currentDiscordAudience();
     const approval = store.approveListingOnly(input.cycleId,store.read(input.cycleId)!.head,input.actor, {
       discordWatchlistGroup: entry.watchlistGroup, website: snapshot as unknown as Record<string,unknown>, discordChunks: attributeOwnerApprovedDiscord([appendDiscordMentions(buildWatchlistDiscordLinkMessage(symbol), audience)], input.actor).map(chunk=>applyDiscordOwnerText(chunk,input.discordText)), discordAudience: audience,
-      notificationKind: "listing", notifyUsers: input.notifyUsers !== false,
+      attachments: input.attachments, notificationKind: "listing", notifyUsers: input.notifyUsers !== false,
     });
     if (approval.body.kind !== "approve" || !approval.body.publication) throw new Error("Listing publication unavailable.");
     const claim=store.claimDelivery(input.cycleId,store.read(input.cycleId)!.head,approval.revision,"website");
@@ -5398,6 +5406,7 @@ export class ManualWatchlistRuntimeManager {
         console.warn(`[Watchlist analysis image] ${symbol}: image rendering unavailable; sending the approved linked message only.`);
       }
     }
+    images.push(...watchlistPostUploadFiles(symbol, approval.body.publication.attachments));
     const channelClaim = store.claimDelivery(input.cycleId, state.head, approval.revision, "discord");
     if (channelClaim.reason === "acknowledged") return state;
     for (let index = 0; index < approval.body.publication.discordChunks.length; index++) {
@@ -5449,7 +5458,7 @@ export class ManualWatchlistRuntimeManager {
     return store!.read(input.cycleId);
   }
 
-  async approveTradersLinkAiRead(input: { symbol: string; cycleId: string; expectedHead: number; draftRevision: number; actor: string; previewHash: string; notifyUsers?: boolean; discordText?: string }) {
+  async approveTradersLinkAiRead(input: { symbol: string; cycleId: string; expectedHead: number; draftRevision: number; actor: string; previewHash: string; notifyUsers?: boolean; discordText?: string; attachments?: WatchlistPostAttachments }) {
     const review = await this.approveTradersLinkAiReadForWebsite(input);
     if (!review?.approved) throw new Error("Publication approval is unavailable.");
     return this.publishApprovedTradersLinkAiReadToDiscord({ symbol: input.symbol, cycleId: input.cycleId, approvalRevision: review.approved.revision });
@@ -5496,7 +5505,8 @@ export class ManualWatchlistRuntimeManager {
     symbol: string,
     activation: string,
     jobId: string,
-  ): Promise<TradersLinkAiReadPayload> {
+    previousData?: string,
+  ) {
     const eligible = () =>
       this.getTradersLinkAiReadGenerationAvailability(undefined, { requestedTrigger: "manual" }).allowed &&
       this.getTradersLinkAiReadDailyCostBudgetStatus().canStartRequest;
@@ -5532,7 +5542,8 @@ export class ManualWatchlistRuntimeManager {
     };
     const research = await this.researchForAnalysis(symbol, packet.dataAsOf);
     if (!eligible()) throw new Error("Analysis unavailable.");
-    return service.generate({
+    let data: string | undefined;
+    const read = await service.generate({
       snapshot: packet.snapshot,
       priceAction: packet.priceAction,
       dataAsOf: packet.dataAsOf,
@@ -5540,11 +5551,15 @@ export class ManualWatchlistRuntimeManager {
       analysisFormat: this.analysisFormat,
       generationId: jobId,
       resultDestination: "company_owner",
+      previousMemberMarketData: previousData,
+      onMemberMarketData: value => { data = value; },
       canStartFallback: eligible,
       onAttempt: (attempt) => {
         this.options.tradersLinkAiReadCostLedger?.recordAttempt({ attempt, trigger: "member_request" });
       },
     });
+    if (!data) throw new Error("Member analysis data package is unavailable.");
+    return { read, packet: { symbol, generationId: jobId, data } };
   }
 
   /**
@@ -12335,17 +12350,26 @@ export class ManualWatchlistRuntimeManager {
       additionalReceipts:(symbol,cycleId,group)=>this.notesPublications().receipts(symbol,cycleId,group),
     });
   }
+  async getDiscordGeneratedImages(symbol: string) {
+    const { publication } = this.getTradersLinkAiReadPublicationPreview(symbol);
+    if (publication.analysisImageVersion !== 1) return [];
+    const website = publication.website as unknown as LiveWatchlistCardPatch;
+    const read = JSON.parse(website.cards.tradersLinkAiRead!.body) as TradersLinkAiReadPayload;
+    const images = await renderAnalysisImages(read, website.tradersLinkAiReadDipBuyPlanVisible !== false);
+    return images.map(image => ({ description: image.description, base64: Buffer.from(image.bytes).toString("base64") }));
+  }
   getDiscordTextPreview(symbol:string,kind:string,to:string,actor:string){
     symbol=normalizeSymbol(symbol);
     let content:string;
-    if(kind==='analysis')content=attributeOwnerApprovedDiscord(this.getTradersLinkAiReadPublicationPreview(symbol).publication.discordChunks,actor)[0];
+    let followingChunks: string[] = [];
+    if(kind==='analysis') [content,...followingChunks]=attributeOwnerApprovedDiscord(this.getTradersLinkAiReadPublicationPreview(symbol).publication.discordChunks,actor);
     else if(kind==='listing')content=attributeOwnerApprovedDiscord([appendDiscordMentions(buildWatchlistDiscordLinkMessage(symbol),currentDiscordAudience())],actor)[0];
     else if(kind==='move'){const copy=categoryMoveCopy(symbol,to),linked=buildWatchlistDiscordLinkMessage(symbol);content=appendDiscordMentions(copy.title+'\n'+copy.body+linked.slice(linked.indexOf('\n\n')),currentDiscordAudience());}
     else throw Error('Invalid Discord preview.');
-    const parts=discordTextParts(formatWatchlistDiscordHeading(content));return {...parts,maxLength:2000-parts.suffix.length};
+    const parts=discordTextParts(formatWatchlistDiscordHeading(content));return {...parts,followingChunks,maxLength:2000-parts.suffix.length};
   }
   getCategoryMoves(symbol:string){return this.categoryMoves().status(normalizeSymbol(symbol));}
-  async moveCategory(input:{symbol:string;id:string;to:string;notify:boolean;cycleId?:string;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;retryOnly?:boolean}){
+  async moveCategory(input:{symbol:string;id:string;to:string;notify:boolean;cycleId?:string;deleteSource?:boolean;freeChat?:boolean;actor:string;messageId?:string;discordText?:string;attachments?:WatchlistPostAttachments;retryOnly?:boolean}){
     const symbol=normalizeSymbol(input.symbol),entry=this.watchlistStore.getEntry(symbol);
     if(input.cycleId&&entry?.publicationReview?.cycleId!==input.cycleId&&!(input.to==='private'&&this.getCategoryMoves(symbol).some(move=>move.id===input.id&&move.current&&move.cycleId===input.cycleId)))throw new Error('Ticker activation changed. Reload its controls.');
     if(watchlistGroupForActivation({symbol,watchlistGroup:input.to as WatchlistGroup})!==input.to)throw new Error("Invalid Watchlist category.");

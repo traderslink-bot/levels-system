@@ -1,3 +1,4 @@
+import { readWatchlistPostAttachments, watchlistPostUploadFiles, type WatchlistPostAttachments } from "../alerts/watchlist-post-attachments.js";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -304,12 +305,15 @@ export class ReviewedDailyWatchlistRecapPoster {
     this.receiptPath = options.receiptPath ?? DEFAULT_REVIEWED_DAILY_WATCHLIST_RECAP_RECEIPT_FILE;
   }
 
-  post(bodyTextValue: unknown, idempotencyKeyValue: unknown, resolution?: { outcome: "not_posted" | "posted"; messageId?: string; channelId?: string }): Promise<ReviewedDailyWatchlistRecapReceipt> {
+  post(bodyTextValue: unknown, idempotencyKeyValue: unknown, resolution?: { outcome: "not_posted" | "posted"; messageId?: string; channelId?: string }, attachmentInput?: unknown): Promise<ReviewedDailyWatchlistRecapReceipt> {
     const bodyText = typeof bodyTextValue === "string" ? bodyTextValue.trim() : "";
     const idempotencyKey = typeof idempotencyKeyValue === "string" ? idempotencyKeyValue.trim() : "";
     assertReviewedRecapInput(bodyText, idempotencyKey);
     const stored = loadReviewedReceipts(this.receiptPath);
-    const bodyHash = createHash("sha256").update(bodyText).digest("hex");
+    const attachments = readWatchlistPostAttachments(attachmentInput);
+    const digest = createHash("sha256").update(bodyText);
+    if (attachments?.images.length) digest.update("\0").update(JSON.stringify(attachments.images));
+    const bodyHash = digest.digest("hex");
     if (stored.attempts?.[idempotencyKey] && stored.attempts[idempotencyKey].bodyHash !== bodyHash) throw new Error("Invalid reviewed recap key reuse.");
     const prior = stored.receipts[idempotencyKey];
     if (prior) return Promise.resolve(prior);
@@ -325,7 +329,7 @@ export class ReviewedDailyWatchlistRecapPoster {
       saveReviewedReceipts(this.receiptPath, stored);
     }
     if (stored.attempts?.[idempotencyKey]?.pending) throw new Error("Reviewed recap delivery needs reconciliation before retry.");
-    const promise = this.postOnce(bodyText, idempotencyKey).finally(() => {
+    const promise = this.postOnce(bodyText, idempotencyKey, bodyHash, attachments).finally(() => {
       this.inFlight.delete(idempotencyKey);
     });
     this.inFlight.set(idempotencyKey, promise);
@@ -335,12 +339,14 @@ export class ReviewedDailyWatchlistRecapPoster {
   private async postOnce(
     bodyText: string,
     idempotencyKey: string,
+    bodyHash: string,
+    attachments?: WatchlistPostAttachments,
   ): Promise<ReviewedDailyWatchlistRecapReceipt> {
     const suffix = `\n\n@everyone\n<@&${this.options.premiumRoleId}>`;
     const messages = splitReviewedRecapBody(bodyText, suffix);
     let lastMessage: { id?: unknown; channel_id?: unknown } = {};
     const initial = loadReviewedReceipts(this.receiptPath);
-    const attempt = initial.attempts?.[idempotencyKey] ?? { bodyHash: createHash("sha256").update(bodyText).digest("hex"), pending: false, messages: [] };
+    const attempt = initial.attempts?.[idempotencyKey] ?? { bodyHash, pending: false, messages: [] };
     for (const content of messages.slice(attempt.messages.length)) {
       attempt.pending = true;
       const beforeSend = loadReviewedReceipts(this.receiptPath);
@@ -348,13 +354,22 @@ export class ReviewedDailyWatchlistRecapPoster {
       saveReviewedReceipts(this.receiptPath, beforeSend);
       const webhookUrl = new URL(this.options.webhookUrl);
       webhookUrl.searchParams.set("wait", "true");
+      const files = attempt.messages.length === 0 ? watchlistPostUploadFiles("RECAP", attachments) : [];
+      const payload = {
+        content,
+        allowed_mentions: { parse: ["everyone"], roles: [this.options.premiumRoleId] },
+        ...(files.length ? { attachments: files.map((file, id) => ({ id, filename: file.filename, description: file.description })) } : {}),
+      };
+      const form = new FormData();
+      if (files.length) {
+        form.set("payload_json", JSON.stringify(payload));
+        files.forEach((file, index) => form.set(`files[${index}]`, new Blob([new Uint8Array(file.bytes)], {
+          type: file.filename.endsWith(".jpg") ? "image/jpeg" : "image/png",
+        }), file.filename));
+      }
       const response = await fetchWithTimeout(this.fetchImpl, webhookUrl.toString(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          content,
-          allowed_mentions: { parse: ["everyone"], roles: [this.options.premiumRoleId] },
-        }),
+        ...(files.length ? { body: form } : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }),
       }, DISCORD_WEBHOOK_TIMEOUT_MS);
       if (!response.ok) {
         // Explicit rejections did not create a message; the same saved attempt may retry.

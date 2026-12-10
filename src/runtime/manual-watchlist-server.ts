@@ -1,3 +1,6 @@
+import { WatchlistAiPrompts } from "./watchlist-ai-prompts.js";
+import { SIMPLE_ANALYSIS_PROMPT } from "../lib/ai/watchlist-simple-analysis.js";
+import { buildTradersLinkAiReadDeveloperPrompt } from "../lib/ai/traderslink-ai-read-service.js";
 import { MemberAnalysisExecutor } from "./member-analysis-executor.js";
 import { WATCHLIST_MARKET_DATA_PROFILES, watchlistProviderRolesMatch, identifyWatchlistMarketDataProfile, WatchlistMarketDataProfileGate, WatchlistProfileChangeError } from "./watchlist-market-data-profile.js";
 import { upcomingTopWatchesGroup } from "../lib/monitoring/top-watches-calendar.js";
@@ -9,12 +12,13 @@ import { PrivateWatchlistGenerationStore } from "./private-watchlist-generation-
 import { createPrivateWatchlistGenerationAdapter } from "./private-watchlist-generation-adapter.js";
 import { ANALYSIS_REVIEW_PATHS, dispatchAnalysisReviewRequest } from "./manual-watchlist-analysis-review-api.js";
 import { TradersLinkAiReadAuditStore } from "../lib/ai/traderslink-ai-read-audit.js";
-import { exportAnalysisReview } from "../lib/ai/traderslink-ai-read-review-export.js";
+import { clearRemovedTickerCandleCache, listRemovedTickerCandleCaches, watchlistCandleCacheBytes, watchlistStorageFileBytes } from "../lib/ai/watchlist-analysis-storage-breakdown.js";
+import { exportAnalysisReview, matchStoredAnalysisCaptures, serializeAnalysisExport } from "../lib/ai/traderslink-ai-read-review-export.js";
 
 import { spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -230,6 +234,7 @@ type RuntimeHistoricalProviderName = (typeof RUNTIME_HISTORICAL_PROVIDER_OPTIONS
 
 type RuntimeProviderConfig = {
   version: typeof PROVIDER_CONFIG_VERSION;
+  alpacaOvernightEnabled?: boolean;
   lastUpdated: number;
   historicalProvider: RuntimeHistoricalProviderName;
   liveProvider: LivePriceProviderName;
@@ -304,6 +309,7 @@ function loadRuntimeProviderConfig(path: string): RuntimeProviderConfig | null {
 
     return {
       version: PROVIDER_CONFIG_VERSION,
+      alpacaOvernightEnabled: parsed.alpacaOvernightEnabled === true,
       lastUpdated:
         typeof parsed.lastUpdated === "number" && Number.isFinite(parsed.lastUpdated)
           ? parsed.lastUpdated
@@ -326,9 +332,11 @@ function saveRuntimeProviderConfig(
   path: string,
   config: Omit<RuntimeProviderConfig, "version" | "lastUpdated">,
 ): void {
+  const previous = loadRuntimeProviderConfig(path);
   const persisted: RuntimeProviderConfig = {
+    alpacaOvernightEnabled: previous?.alpacaOvernightEnabled === true,
     version: PROVIDER_CONFIG_VERSION,
-    lastUpdated: Math.max(Date.now(), (loadRuntimeProviderConfig(path)?.lastUpdated ?? 0) + 1),
+    lastUpdated: Math.max(Date.now(), (previous?.lastUpdated ?? 0) + 1),
     ...config,
   };
   const tempPath = `${path}.tmp`;
@@ -638,6 +646,8 @@ async function main(): Promise<void> {
     persistedProviderConfig?.sameDayCandleProvider ??
       process.env[MANUAL_WATCHLIST_SAME_DAY_CANDLE_PROVIDER_ENV],
   ) ?? "moomoo";
+  let alpacaOvernightEnabled = persistedProviderConfig?.alpacaOvernightEnabled === true;
+  const allowAlpacaOvernight = () => alpacaOvernightEnabled;
   const historicalLookbackBars = resolveManualWatchlistHistoricalLookbacks(historicalProviderName);
   const historicalProvider = createHistoricalCandleProvider({
     provider: historicalProviderName,
@@ -648,6 +658,7 @@ async function main(): Promise<void> {
   });
   const liveProvider = createLivePriceProvider({
     provider: liveProviderName,
+    alpacaOvernightEnabled: allowAlpacaOvernight,
     ib,
   });
   const rawCandleService = new CandleFetchService(historicalProvider);
@@ -798,7 +809,10 @@ async function main(): Promise<void> {
     process.env,
     join(durableDataDirectory, "reviewed-watchlist-daily-recap-receipts.json"),
   );
-  const tradersLinkAiReadService = createTradersLinkAiReadServiceFromEnv();
+  const aiPrompts = new WatchlistAiPrompts(join(durableDataDirectory, "watchlist-ai-prompts.json"), {
+    simple: SIMPLE_ANALYSIS_PROMPT, current: buildTradersLinkAiReadDeveloperPrompt(),
+  });
+  const tradersLinkAiReadService = createTradersLinkAiReadServiceFromEnv(process.env, undefined, format => aiPrompts.selected(format));
   const tradersLinkAiReadSettingsPersistence = new TradersLinkAiReadSettingsPersistence({
     ...(process.env.TRADERSLINK_AI_READ_SETTINGS_FILE?.trim()
       ? { filePath: process.env.TRADERSLINK_AI_READ_SETTINGS_FILE.trim() }
@@ -886,11 +900,12 @@ async function main(): Promise<void> {
           yahooClient,
         })
       : null;
+  const reviewStore = new TradersLinkAiReadReviewStore(join(durableDataDirectory, "ai-read-owner-reviews"));
   const manager = new ManualWatchlistRuntimeManager({
     correctionHistory: rawCandleService,
-    overnightLivePricesEnabled: () => liveProviderName === "alpaca",
+    overnightLivePricesEnabled: () => liveProviderName === "alpaca" && allowAlpacaOvernight(),
     realtimeTickerPrices: () => liveProviderName === "alpaca",
-    tradersLinkAiReadReviewStore: new TradersLinkAiReadReviewStore(join(durableDataDirectory, "ai-read-owner-reviews")),
+    tradersLinkAiReadReviewStore: reviewStore,
     initialReviewBeforePublishingEnabled: persistedTradersLinkAiReadSettings?.reviewBeforePublishingEnabled ?? true,
     initialAutoPublishBoundaryRefreshes: persistedTradersLinkAiReadSettings?.autoPublishBoundaryRefreshes ?? false,
     initialNotifyAutomaticAnalysisUpdates: persistedTradersLinkAiReadSettings?.notifyAutomaticAnalysisUpdates ?? true,
@@ -1161,7 +1176,27 @@ async function main(): Promise<void> {
       persisted: !saved || watchlistProviderRolesMatch(roles, saved),
       changing: profileGate.busy };
   };
-  const memberAnalyses = new MemberAnalysisExecutor((symbol, activation, id) => manager.generateMemberAnalysis(symbol,activation,id));
+  const analysisArchives = new TradersLinkAiReadAuditStore({ directory: join(durableDataDirectory, "ai-read-diagnostics") });
+  const analysisExportSecrets = [process.env.OPENAI_API_KEY, runtimeAccessToken, process.env.DISCORD_BOT_TOKEN,
+    process.env.TRADERSLINK_WATCHLIST_PUBLISHER_TOKEN].filter((value): value is string => Boolean(value));
+  const removedSymbols = () => new Set([
+    ...manager.getEntries().filter(entry => !manager.isAnalysisStorageProtected(entry.symbol)).map(entry => entry.symbol),
+    ...reviewStore.storedSymbols().filter(symbol => !manager.isAnalysisStorageProtected(symbol)),
+  ]);
+  const measureStorage = async () => {
+    const logPaths = [...new Set([durableFiles.aiReadRunLedger, watchlistLifecyclePath, marketStructureLifecyclePath]
+      .filter((path): path is string => Boolean(path)))];
+    const [diagnostics, candleCacheBytes, logSizes] = await Promise.all([
+      analysisArchives.measureCapturedPackets(),
+      watchlistCandleCacheBytes(candleCacheDirectoryPath),
+      Promise.all(logPaths.map(watchlistStorageFileBytes)),
+    ]);
+    return { diagnostics, candleCacheBytes, logBytes: logSizes.reduce((sum, bytes) => sum + bytes, 0),
+      removedTickerCandleCaches: listRemovedTickerCandleCaches(candleCacheDirectoryPath, removedSymbols()),
+      candleCacheReplay: runtimeCandleCacheMode === "replay" };
+  };
+  let storageMeasurement: ReturnType<typeof measureStorage> | undefined;
+  const memberAnalyses = new MemberAnalysisExecutor((symbol, activation, id, prior) => manager.generateMemberAnalysis(symbol, activation, id, prior));
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", `http://${LOCAL_BIND_HOST}`);
 
@@ -1175,6 +1210,21 @@ async function main(): Promise<void> {
 
     if (isRailwayRuntime && !requestHasRuntimeAccess(request, runtimeAccessToken!)) {
       sendJson(response, 401, { error: "Runtime access token required." });
+      return;
+    }
+
+    if (url.pathname === "/api/runtime/ai-prompts") {
+      if (!runtimeAccessToken || !requestHasRuntimeAccess(request, runtimeAccessToken)) {
+        sendJson(response, 401, { error: "Unauthorized." }); return;
+      }
+      if (request.method !== "GET" && request.method !== "POST") {
+        sendJson(response, 405, { error: "Method not allowed." }); return;
+      }
+      response.setHeader("Cache-Control", "private, no-store");
+      try {
+        sendJson(response, 200, request.method === "GET" ? aiPrompts.snapshot() :
+          aiPrompts.update(await readJsonBody(request, 512 * 1024) as Record<string, unknown>));
+      } catch { sendJson(response, 409, { error: "Could not save or load AI prompts. Refresh and try again." }); }
       return;
     }
 
@@ -1198,7 +1248,7 @@ async function main(): Promise<void> {
         return;
       }
       try {
-        const b = (await readJsonBody(request, 2048)) as Record<string, unknown>;
+        const b = (await readJsonBody(request, 2 * 1024 * 1024)) as Record<string, unknown>;
         if (
           typeof b.symbol !== "string" ||
           !/^[A-Z][A-Z0-9.-]{0,14}$/.test(b.symbol) ||
@@ -1207,9 +1257,170 @@ async function main(): Promise<void> {
           typeof b.dispatchedAt !== "number"
         )
           throw new Error();
-        sendJson(response, 200, memberAnalyses.start(id, b.symbol, b.activation, b.boot, b.dispatchedAt));
+        let prior: string | undefined;
+        let priorGeneration: string | undefined;
+        if (b.previousPacket !== undefined) {
+          const packet = b.previousPacket as Record<string, unknown> | null;
+          if (!packet || packet.symbol !== b.symbol || typeof packet.generationId !== "string" ||
+              packet.generationId === id || !/^[0-9a-f-]{36}$/i.test(packet.generationId) ||
+              typeof packet.data !== "string" || Buffer.byteLength(packet.data) > 512 * 1024) throw Error();
+          const data = JSON.parse(packet.data);
+          if (!data || typeof data !== "object" || Array.isArray(data)) throw Error();
+          prior = packet.data;
+          priorGeneration = packet.generationId;
+        }
+        sendJson(response, 200, memberAnalyses.start(id, b.symbol, b.activation, b.boot, b.dispatchedAt, prior, priorGeneration));
       } catch {
         sendJson(response, 409, { error: "Member analysis request unavailable." });
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/runtime/removed-analyses") {
+      if (!runtimeAccessToken || !requestHasRuntimeAccess(request, runtimeAccessToken)) {
+        sendJson(response, 401, { error: "Unauthorized." });
+        return;
+      }
+      response.setHeader("Cache-Control", "private, no-store");
+      if (startupState !== "ready") {
+        sendJson(response, 503, { error: "Watchlist storage is still starting." });
+        return;
+      }
+      const isProtected = (symbol: string) => manager.isAnalysisStorageProtected(symbol);
+      const validSymbol = (symbol: unknown): symbol is string =>
+        typeof symbol === "string" && /^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(symbol);
+      try {
+        if (request.method === "GET") {
+          const symbol = url.searchParams.get("download");
+          if (symbol !== null) {
+            if (!validSymbol(symbol) || isProtected(symbol)) {
+              sendJson(response, 409, { error: "This ticker is on the Watchlist or unavailable." });
+              return;
+            }
+            const cycles = reviewStore.exportStoredAnalyses(symbol);
+            if (!cycles.length) sendJson(response, 404, { error: "No saved analyses." });
+            else sendJson(response, 200, JSON.parse(serializeAnalysisExport(matchStoredAnalysisCaptures(symbol, cycles, analysisArchives), analysisExportSecrets)));
+          } else {
+            const offset = Number(url.searchParams.get("offset") ?? 0);
+            if (!Number.isSafeInteger(offset) || offset < 0) sendJson(response, 400, { error: "Invalid archive page." });
+            else sendJson(response, 200, reviewStore.listStoredAnalyses(isProtected, offset));
+          }
+        } else if (request.method === "POST") {
+          const body = await readJsonBody(request, 2048);
+          if (!validSymbol(body.symbol) || typeof body.revision !== "string" ||
+              (body.kind !== undefined && body.kind !== "candles")) {
+            sendJson(response, 400, { error: "Invalid storage deletion request." });
+            return;
+          }
+          const ownedRemoved = removedSymbols();
+          const removed = body.kind === "candles"
+            ? runtimeCandleCacheMode !== "replay" && clearRemovedTickerCandleCache(candleCacheDirectoryPath, body.symbol,
+              body.revision, symbol => ownedRemoved.has(symbol) && !isProtected(symbol))
+            : reviewStore.deleteStoredAnalyses(body.symbol, body.revision, isProtected);
+          sendJson(response, removed ? 200 : 409, removed ? { ok: true } : {
+            error: "Ticker is active, work is still pending, or the archive changed.",
+          });
+        } else sendJson(response, 405, { error: "Method not allowed." });
+      } catch {
+        sendJson(response, 503, { error: "Saved analysis storage is temporarily unavailable." });
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/runtime/analysis-archives") {
+      if (!runtimeAccessToken || !requestHasRuntimeAccess(request, runtimeAccessToken)) {
+        sendJson(response, 401, { error: "Unauthorized." });
+        return;
+      }
+      response.setHeader("Cache-Control", "private, no-store");
+      if (startupState !== "ready") {
+        sendJson(response, 503, { error: "Watchlist storage is still starting." });
+        return;
+      }
+      try {
+        if (request.method === "GET") {
+          if (url.searchParams.get("breakdown") === "1") {
+            storageMeasurement ??= measureStorage().finally(() => { storageMeasurement = undefined; });
+            sendJson(response, 200, await storageMeasurement);
+            return;
+          }
+          const id = url.searchParams.get("download");
+          if (id !== null) {
+            const record = analysisArchives.readArchive(id);
+            if (!record) sendJson(response, 404, { error: "Archive unavailable." });
+            else sendJson(response, 200, JSON.parse(serializeAnalysisExport(record, analysisExportSecrets)));
+          } else {
+            const offset = Number(url.searchParams.get("offset") ?? 0);
+            if (!Number.isSafeInteger(offset) || offset < 0) {
+              sendJson(response, 400, { error: "Invalid archive page." });
+            } else {
+              const retainedFiles = [
+                ["Watchlist state", durableFiles.watchlistState],
+                ["Analysis spend ledger", process.env.TRADERSLINK_AI_READ_COST_LEDGER_FILE?.trim() || durableFiles.aiReadCostLedger],
+                ["Analysis run history", durableFiles.aiReadRunLedger],
+                ["Watchlist lifecycle log", watchlistLifecyclePath],
+                ["Market data settings", durableFiles.providerConfig],
+                ["Analysis settings", durableFiles.aiReadSettings],
+              ] as const;
+              const retained = retainedFiles.flatMap(([label, path]) => {
+                try {
+                  const file = lstatSync(path);
+                  return file.isFile() && !file.isSymbolicLink() ? [{ label, bytes: file.size }] : [];
+                } catch { return []; }
+              });
+              const knownRemoved = removedSymbols();
+              sendJson(response, 200, { ...analysisArchives.listArchives(offset, Date.now(),
+                symbol => manager.isAnalysisStorageProtected(symbol) || !knownRemoved.has(symbol)), retained });
+            }
+          }
+        } else if (request.method === "POST") {
+          const body = await readJsonBody(request, 2048);
+          const knownRemoved = removedSymbols();
+          const removed = typeof body.id === "string" && typeof body.modified === "number" &&
+            analysisArchives.deleteArchive(body.id, body.modified, Date.now(), symbol =>
+              manager.isAnalysisStorageProtected(symbol) || !knownRemoved.has(symbol));
+          sendJson(response, removed ? 200 : 409, removed ? { ok: true } : { error: "Archive changed or is unavailable." });
+        } else sendJson(response, 405, { error: "Method not allowed." });
+      } catch {
+        sendJson(response, 503, { error: "Analysis archives are temporarily unavailable." });
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/runtime/alpaca-overnight") {
+      if (!runtimeAccessToken || !requestHasRuntimeAccess(request, runtimeAccessToken)) {
+        sendJson(response, 401, { error: "Runtime access token required." });
+        return;
+      }
+      response.setHeader("Cache-Control", "private, no-store");
+      if (request.method === "GET") {
+        sendJson(response, 200, { enabled: alpacaOvernightEnabled });
+        return;
+      }
+      if (request.method !== "POST") {
+        sendJson(response, 405, { error: "Method not allowed." });
+        return;
+      }
+      try {
+        const result = await profileGate.change(async () => {
+          const body = await readJsonBody(request);
+          if (typeof body.enabled !== "boolean") {
+            throw new WatchlistProfileChangeError(400, "Expected a boolean overnight setting.");
+          }
+          saveRuntimeProviderConfig(providerConfigPath, {
+            historicalProvider: historicalProviderName,
+            liveProvider: liveProviderName,
+            sameDayCandleProvider: sameDayCandleProviderName,
+            alpacaOvernightEnabled: body.enabled,
+          });
+          alpacaOvernightEnabled = body.enabled;
+          return { enabled: alpacaOvernightEnabled };
+        });
+        sendJson(response, 200, result);
+      } catch (error) {
+        sendJson(response, error instanceof WatchlistProfileChangeError ? error.status : 500, {
+          error: "Could not save Alpaca overnight data.",
+        });
       }
       return;
     }
@@ -1240,7 +1451,7 @@ async function main(): Promise<void> {
           const next = WATCHLIST_MARKET_DATA_PROFILES[body.profile];
           // Constructors validate required configuration before changing any role.
           const nextHistorical = createHistoricalCandleProvider({ provider: next.historicalProvider, ib });
-          const nextLive = createLivePriceProvider({ provider: next.liveProvider, ib });
+          const nextLive = createLivePriceProvider({ provider: next.liveProvider, ib, alpacaOvernightEnabled: allowAlpacaOvernight });
           const oldHistorical = rawCandleService.getProvider();
           const oldDashboard = dashboardEodhdHistoricalCandleService;
           const oldLookbacks = manager.getHistoricalLookbackBars();
@@ -1295,7 +1506,7 @@ async function main(): Promise<void> {
       try {
         const result = await dispatchAnalysisReviewRequest({
           method: request.method ?? "", pathname: url.pathname, searchParams: url.searchParams,
-          body: request.method === "POST" ? await readJsonBody(request) : undefined,
+          body: request.method === "POST" ? await readJsonBody(request, url.pathname.endsWith("/discord-text") ? 1_450_000 : undefined) : undefined,
           actor: typeof actorHeader === "string" ? actorHeader : undefined,
         }, manager, {
           get: () => manager.getTradersLinkAiReadReviewControls(),
@@ -1303,8 +1514,7 @@ async function main(): Promise<void> {
             const review = cycleId ? manager.getHistoricalTradersLinkAiReadReview(symbol, cycleId) : manager.getTradersLinkAiReadReview(symbol);
             if (!review) throw new Error("Review history unavailable.");
             return exportAnalysisReview({ review, generationId,
-              diagnostics: new TradersLinkAiReadAuditStore({ directory: join(durableDataDirectory, "ai-read-diagnostics") }),
-              secrets: [process.env.OPENAI_API_KEY, runtimeAccessToken, process.env.DISCORD_BOT_TOKEN, process.env.TRADERSLINK_WATCHLIST_PUBLISHER_TOKEN].filter((value): value is string => Boolean(value)),
+              diagnostics: analysisArchives, secrets: analysisExportSecrets,
             });
           },
           save: async (settings) => {
@@ -1370,8 +1580,9 @@ async function main(): Promise<void> {
         return;
       }
       try {
-        const body = await readJsonBody(request) as {
+        const body = await readJsonBody(request, 1_450_000) as {
           bodyText?: unknown;
+          attachments?: unknown;
           idempotencyKey?: unknown;
           deliveryResolution?: { outcome: "not_posted" | "posted"; messageId?: string; channelId?: string };
         };
@@ -1379,6 +1590,7 @@ async function main(): Promise<void> {
           body.bodyText,
           body.idempotencyKey,
           body.deliveryResolution,
+          body.attachments,
         );
         sendJson(response, 200, { posted: true, receipt });
       } catch (error) {
@@ -2043,6 +2255,7 @@ async function main(): Promise<void> {
 
         const nextProvider = createLivePriceProvider({
           provider: requestedProvider,
+          alpacaOvernightEnabled: allowAlpacaOvernight,
           ib,
         });
 

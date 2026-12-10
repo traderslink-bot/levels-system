@@ -95,8 +95,11 @@ const simple={setup:"Observed expansion above the base.",selectionAudit:{note:"P
 test("one simple request, raw candle packet, no search; edit ranges and hidden sections survive",async()=>{
   let calls=0;
   const service=new OpenAITradersLinkAiReadService({apiKey:"test-only",model:"gpt-5.6-luna",webSearchEnabled:true,
+    selectPrompt: format => format === "simple" ? "Use the saved fixture prompt." : undefined,
     fetchImpl:async(_url,options)=>{
       calls++;const body=JSON.parse(String(options?.body));
+      assert.match(body.input[0].content[0].text, /^Use the saved fixture prompt\./);
+      assert.match(body.input[0].content[0].text, /pullbackSelectionAudit/);
       assert.equal(body.tools,undefined);
       assert.equal(body.max_output_tokens,16000);
       const input=JSON.parse(body.input[1].content[0].text);
@@ -141,11 +144,13 @@ test("Company Details owner can generate an off-list simple read through the rea
     } }] } });
   });
   let providerCalls = 0;
+  const requests: Array<{ input: Array<{ content: Array<{ text: string }> }> }> = [];
   const service = new OpenAITradersLinkAiReadService({
     apiKey: "test-only",
     fetchImpl: async (_url, options) => {
       providerCalls++;
       const body = JSON.parse(String(options?.body));
+      requests.push(body);
       assert.equal(typeof JSON.parse(body.input[1].content[0].text).marketPacket.priceAction.recentFiveMinuteBars[0].high, "number");
       return Response.json({ status: "completed", output_text: JSON.stringify(simple) });
     },
@@ -160,8 +165,15 @@ test("Company Details owner can generate an off-list simple read through the rea
     researchForAnalysis: async () => ({ ticker: "TGHL", businessDays: 5, count: 0, articles: [] }),
   } as unknown as ManualWatchlistRuntimeManager;
   const result = await ManualWatchlistRuntimeManager.prototype.generateMemberAnalysis.call(manager, "TGHL", "company", "owner-job");
-  assert.equal(result.analysisFormat, "simple");
-  assert.equal(result.generationId, "owner-job");
-  assert.equal(result.simpleAnalysis?.upside[0]?.high, 1.6);
-  assert.equal(providerCalls, 1);
+  assert.equal(result.read.analysisFormat, "simple");
+  assert.equal(result.read.generationId, "owner-job");
+  assert.equal(result.read.simpleAnalysis?.upside[0]?.high, 1.6);
+  assert.equal(requests[0].input.length, 2);
+  assert.equal(result.packet.data, requests[0].input[1].content[0].text);
+  const refresh = await ManualWatchlistRuntimeManager.prototype.generateMemberAnalysis.call(
+    manager, "TGHL", "company", "refresh-job", result.packet.data);
+  assert.equal(requests[1].input.length, 3);
+  assert.deepEqual(JSON.parse(requests[1].input[2].content[0].text), { previousDataPackage: JSON.parse(result.packet.data) });
+  assert.equal(refresh.packet.data, requests[1].input[1].content[0].text);
+  assert.equal(providerCalls, 2);
 });

@@ -1,3 +1,5 @@
+import type { SimpleAnalysis } from "./watchlist-simple-content.js";
+
 /** Reassess saved candidate labels without altering source candles or live code. */
 export function addHistoricalFourHourReplay(input: any, supplement: any): any {
   const packet = input?.marketPacket;
@@ -127,7 +129,7 @@ export function orderSimpleAnalysisPullbacks(read: any): any {
 
 /** Preserve AI areas; add at most one corroborated outer level, never a rounded invention. */
 export function supplementSimpleUpside(read: any, marketPacket: any): any {
-  if (!Array.isArray(read?.upside) || !(marketPacket?.currentPrice > 0)) return read;
+  if (!Array.isArray(read?.upside) || !read.upside.length || !(marketPacket?.currentPrice > 0)) return read;
   const furthest = Math.max(marketPacket.currentPrice, ...read.upside.map((area: any) =>
     Number.isFinite(area.high) ? area.high : marketPacket.currentPrice));
   const coverage = marketPacket.currentPrice * 1.3;
@@ -140,4 +142,39 @@ export function supplementSimpleUpside(read: any, marketPacket: any): any {
   return {...read,upside:[...read.upside,{low:outer.price,high:outer.price,
     explanation:`$${outer.price} is a farther resistance level if momentum continues through the nearer areas.`,
     evidenceRefs:outer.evidenceRefs}]};
+}
+
+/** Prior candle boundaries are context when there is no supported near-term objective. */
+export function explainMissingSimpleUpside(read: SimpleAnalysis, packet: {
+  currentPrice: unknown;
+  dataAsOf?: unknown;
+  priceAction?: unknown;
+}): SimpleAnalysis {
+  if (read.upside.length || typeof packet.currentPrice !== "number" ||
+      !Number.isFinite(packet.currentPrice) || packet.currentPrice <= 0) return read;
+  const current = packet.currentPrice;
+  const cutoff = typeof packet.dataAsOf === "number" ? packet.dataAsOf : Infinity;
+  const action = packet.priceAction as { recentDailyBars?: unknown; fourHourBars?: unknown } | undefined;
+  let next = Infinity;
+  for (const rows of [action?.recentDailyBars, action?.fourHourBars]) {
+    if (!Array.isArray(rows)) continue;
+    for (const { low, high, timestamp, dateIso } of rows.filter(row => row && typeof row === "object")) {
+      const observedAt = typeof timestamp === "number" ? timestamp : typeof dateIso === "string" ? Date.parse(dateIso) : NaN;
+      if (!Number.isFinite(observedAt) || observedAt > cutoff ||
+          !Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || high < low) continue;
+      // A prior low above current price can be the far edge of a gap.
+      // A highs-only search can skip that boundary and jump far up the chart.
+      for (const boundary of [low, high]) {
+        if (boundary > current + current * 1e-8 && boundary < next) next = boundary;
+      }
+    }
+  }
+  const reference = Number.isFinite(next) ? new Intl.NumberFormat("en-US", {
+    style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: next < 1 ? 6 : 4,
+  }).format(next) : null;
+  const note = reference
+    ? `No nearby upside target was identified. The next readable historical level is ${reference}, a chart reference only.`
+    : "No nearby upside target or higher historical reference was identified in the available candles.";
+  const setup = read.setup.trim();
+  return { ...read, setup: [setup.slice(0, 8000 - note.length - 2).trimEnd(), note].filter(Boolean).join("\n\n") };
 }

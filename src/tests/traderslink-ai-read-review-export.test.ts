@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TradersLinkAiReadReviewStore } from "../lib/ai/traderslink-ai-read-review-store.js";
-import { exportAnalysisReview } from "../lib/ai/traderslink-ai-read-review-export.js";
+import { exportAnalysisReview, matchStoredAnalysisCaptures } from "../lib/ai/traderslink-ai-read-review-export.js";
 
 test("audit export selects one generation, retains its edits/approval and redacts credentials", () => {
   const directory = mkdtempSync(join(tmpdir(), "review-export-"));
@@ -66,5 +66,36 @@ test("a rejected attempt without any draft remains exportable", () => {
     store.saveDraft({ cycleId: "cycle", expectedHead: 6, actor: "generator", generationId: "late", payload: { symbol: "FTFT", currentRead: "late original" } });
     assert.equal(store.read("cycle")?.cancelled, true);
     assert.throws(() => store.approve("cycle", 7, 7, "owner"), /Draft changed/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("bundle matches originals and edits to captured attempts and marks missing captures", () => {
+  const directory = mkdtempSync(join(tmpdir(), "review-export-matched-"));
+  try {
+    const store = new TradersLinkAiReadReviewStore(directory);
+    store.begin("run", "PDSB", true, "owner");
+    const original = store.saveDraft({ cycleId: "run", expectedHead: 1, actor: "generator", generationId: "g1",
+      payload: { symbol: "PDSB", currentRead: "original" } });
+    const edit = store.saveDraft({ cycleId: "run", expectedHead: 2, actor: "owner",
+      payload: { symbol: "PDSB", currentRead: "edited" } });
+    const refresh = store.saveDraft({ cycleId: "run", expectedHead: 3, actor: "generator", generationId: "g2",
+      payload: { symbol: "PDSB", currentRead: "updated" } });
+    const bundle = matchStoredAnalysisCaptures("PDSB", store.exportStoredAnalyses("PDSB"), {
+      read: generationId => generationId === "g1" ? {
+        version: 1,
+        events: (["request", "response"] as const).map(phase => ({
+          generationId, phase, requestId: "attempt-2", symbol: "PDSB", at: 10, payload: { phase },
+        })),
+      } : null,
+    });
+    assert.deepEqual(bundle.cycles[0]?.analysisVersions, [
+      { revision: original.revision, generationId: "g1" },
+      { revision: edit.revision, generationId: "g1" },
+      { revision: refresh.revision, generationId: "g2" },
+    ]);
+    assert.deepEqual(bundle.captures.map(capture => [capture.generationId, capture.status, capture.attempts.length]), [
+      ["g1", "available", 1],
+      ["g2", "not_captured_or_expired", 0],
+    ]);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

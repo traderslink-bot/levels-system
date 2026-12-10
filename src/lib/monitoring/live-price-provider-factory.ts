@@ -11,6 +11,7 @@ export type LivePriceProviderName = "ibkr" | "eodhd" | "moomoo" | "alpaca";
 export type LivePriceProviderFactoryOptions = {
   provider?: LivePriceProviderName;
   ib?: IBApi;
+  alpacaOvernightEnabled?: () => boolean;
 };
 
 export function resolveLivePriceProviderName(raw: string | undefined): LivePriceProviderName {
@@ -24,7 +25,7 @@ export function resolveLivePriceProviderName(raw: string | undefined): LivePrice
 export function createLivePriceProvider(options: LivePriceProviderFactoryOptions = {}): LivePriceProvider {
   const provider = options.provider ?? resolveLivePriceProviderName(process.env.LEVEL_LIVE_PRICE_PROVIDER);
 
-  if (provider === "alpaca") return new AlpacaRuntimeLivePriceProvider();
+  if (provider === "alpaca") return new AlpacaRuntimeLivePriceProvider({ overnightEnabled: options.alpacaOvernightEnabled });
 
   if (provider === "eodhd") {
     return new EodhdLivePriceProvider();

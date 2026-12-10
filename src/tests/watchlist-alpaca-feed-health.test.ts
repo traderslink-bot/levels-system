@@ -42,7 +42,7 @@ test("disconnected, failing and expired connections never use a fresh trade to c
 
 test("available BOATS request is distinguished from a new trade without extra requests", async () => {
   const now=Date.parse("2026-11-09T03:00:00Z"); let calls=0;
-  const provider=new AlpacaRuntimeLivePriceProvider({url:"https://gateway.example/",token:"offline",now:()=>now,
+  const provider=new AlpacaRuntimeLivePriceProvider({url:"https://gateway.example/",token:"offline",now:()=>now,overnightEnabled:()=>true,
     fetcher:async()=>{calls++;return Response.json({feed:"boats",trade:null});}});
   try {
     await provider.start([{symbol:"TEST",active:true}],()=>assert.fail("no trade to publish"));
@@ -51,4 +51,46 @@ test("available BOATS request is distinguished from a new trade without extra re
     assert.deepEqual(provider.getFeedHealth(),{connected:true,checkedAt:now});
     assert.equal(watchlistPriceFeedStatus({now,regularSessionsClosed:true,overnightEnabled:true,lastPriceAgeMs:null,transport:provider.getFeedHealth()}),"live");
   } finally {await provider.stop();}
+});
+
+test("overnight data defaults off and sends no Alpaca requests", async () => {
+  const now = Date.parse("2026-11-09T03:00:00Z");
+  let requests = 0;
+  const provider = new AlpacaRuntimeLivePriceProvider({
+    url: "https://gateway.example/",
+    token: "offline",
+    now: () => now,
+    fetcher: async () => { requests++; return Response.json({ feed: "boats" }); },
+  });
+  try {
+    await provider.start([{ symbol: "TEST", active: true }], () => assert.fail("unexpected trade"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests, 0);
+    assert.deepEqual(provider.getFeedHealth(), { connected: false, checkedAt: now });
+  } finally {
+    await provider.stop();
+  }
+});
+
+test("turning overnight data off discards an in-flight BOATS response", async () => {
+  const now = Date.parse("2026-11-09T03:00:00Z");
+  let enabled = true;
+  let complete!: (response: Response) => void;
+  const response = new Promise<Response>(resolve => { complete = resolve; });
+  const provider = new AlpacaRuntimeLivePriceProvider({
+    url: "https://gateway.example/",
+    token: "offline",
+    now: () => now,
+    overnightEnabled: () => enabled,
+    fetcher: () => response,
+  });
+  try {
+    await provider.start([{ symbol: "TEST", active: true }], () => assert.fail("unexpected trade"));
+    enabled = false;
+    complete(Response.json({ feed: "boats", trade: { p: 4, t: new Date(now).toISOString() } }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(provider.getFeedHealth(), { connected: false, checkedAt: now });
+  } finally {
+    await provider.stop();
+  }
 });

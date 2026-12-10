@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 export type AiReadAuditEvent = {
@@ -132,6 +133,86 @@ export class TradersLinkAiReadAuditStore {
     } finally {
       if (temporaryPath) { try { unlinkSync(temporaryPath); } catch { /* best-effort own temp cleanup */ } }
     }
+  }
+
+  listArchives(offset: number, now = Date.now(), isProtected: (symbol: string) => boolean = () => false) {
+    const files = this.archiveFiles();
+    const names = new Set(files.map(file => file.name));
+    const completed = files.filter(file => file.name.endsWith(".json") && file.bytes <= this.maxArtifactBytes &&
+      names.has(file.name.replace(/\.json$/, ".complete")))
+      .sort((left, right) => right.modified - left.modified || left.name.localeCompare(right.name));
+    return {
+      bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+      count: completed.length,
+      archives: completed.slice(offset, offset + 25).flatMap(file => {
+        const id = file.name.slice(0, 64);
+        try {
+          const record = JSON.parse(readFileSync(join(this.directory, file.name), "utf8"));
+          const symbol = record.events?.[0]?.symbol;
+          return [{ id, symbol: typeof symbol === "string" && /^[A-Z0-9.-]{1,16}$/.test(symbol) ? symbol : "Unknown",
+            bytes: file.bytes, modified: file.modified, deletable: typeof symbol === "string" && !isProtected(symbol) && this.canRemoveArchive(file, now) }];
+        } catch { return []; }
+      }),
+    };
+  }
+
+  private archiveFiles() {
+    if (!existsSync(this.directory)) return [];
+    const directory = lstatSync(this.directory);
+    if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("Archive unavailable.");
+    return this.files();
+  }
+
+  private canRemoveArchive(file: { name: string; modified: number }, now: number) {
+    // A failed attempt can still be followed by another request with the same generation ID.
+    return now - file.modified >= 3_600_000 && this.completedCapture(file.name);
+  }
+
+  private archiveFile(id: string) {
+    if (!/^[a-f0-9]{64}$/.test(id)) return null;
+    const files = this.archiveFiles();
+    if (!files.some(file => file.name === id + ".complete")) return null;
+    const file = files.find(file => file.name === id + ".json");
+    return file && file.bytes <= this.maxArtifactBytes ? file : null;
+  }
+
+  readArchive(id: string): unknown {
+    const file = this.archiveFile(id);
+    if (!file || !this.completedCapture(file.name)) return null;
+    return JSON.parse(readFileSync(join(this.directory, file.name), "utf8"));
+  }
+
+  deleteArchive(id: string, expectedModified: number, now = Date.now(), isProtected: (symbol: string) => boolean = () => false): boolean {
+    const file = this.archiveFile(id);
+    if (!file || file.modified !== expectedModified || !this.canRemoveArchive(file, now)) return false;
+    const record = JSON.parse(readFileSync(join(this.directory, file.name), "utf8")) as { events: AiReadAuditEvent[] };
+    if (record.events.some(event => typeof event.symbol !== "string" || isProtected(event.symbol))) return false;
+    unlinkSync(join(this.directory, file.name));
+    unlinkSync(join(this.directory, id + ".complete"));
+    return true;
+  }
+
+  async measureCapturedPackets() {
+    const bytes = { requests: 0, responses: 0, other: 0, unreadable: 0 };
+    for (const file of this.archiveFiles()) {
+      if (!file.name.endsWith(".json")) { bytes.other += file.bytes; continue; }
+      if (file.bytes > this.maxArtifactBytes) { bytes.unreadable += file.bytes; continue; }
+      try {
+        const text = await readFile(join(this.directory, file.name), "utf8");
+        const record = JSON.parse(text);
+        if (record.version !== 1 || !Array.isArray(record.events)) throw new Error("Invalid capture.");
+        let requestBytes = 0;
+        let responseBytes = 0;
+        for (const event of record.events) {
+          if (event?.phase === "request") requestBytes += Buffer.byteLength(JSON.stringify(event));
+          else if (event?.phase === "response") responseBytes += Buffer.byteLength(JSON.stringify(event));
+        }
+        bytes.requests += requestBytes;
+        bytes.responses += responseBytes;
+        bytes.other += Math.max(0, Buffer.byteLength(text) - requestBytes - responseBytes);
+      } catch { bytes.unreadable += file.bytes; }
+    }
+    return bytes;
   }
 
   read(generationId: string): { version: 1; events: AiReadAuditEvent[] } | null {

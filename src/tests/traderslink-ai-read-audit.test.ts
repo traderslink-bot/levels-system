@@ -114,3 +114,40 @@ test("capacity can reclaim a terminal capture whose marker was lost without touc
   assert.equal(store.read("next")?.events.length, 1);
   assert.equal(readFileSync(join(directory, "owner-revisions.json"), "utf8"), "preserve");
 }));
+
+test("archive actions protect incomplete captures and reject stale deletes", () => withStore(directory => {
+  const store = new TradersLinkAiReadAuditStore({ directory });
+  store.save(event("active"));
+  store.save(event("finished", "prepared_payload"));
+  const recent = store.listArchives(0);
+  assert.equal(recent.count, 1);
+  const [archive] = recent.archives;
+  assert.ok(archive);
+  assert.equal(archive.symbol, "TEST");
+  assert.equal(archive.deletable, false);
+  assert.deepEqual(store.readArchive(archive.id), store.read("finished"));
+  const later = Date.now() + 3_600_001;
+  assert.equal(store.deleteArchive(archive.id, archive.modified + 1, later), false);
+  assert.equal(store.deleteArchive("../owner-revisions", archive.modified, later), false);
+  assert.equal(store.deleteArchive(archive.id, archive.modified, later), true);
+  assert.ok(store.read("active"));
+  assert.equal(store.readArchive(archive.id), null);
+}));
+
+test("storage measurement separates serialized requests and responses without modifying captures", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "analysis-archive-size-"));
+  try {
+    const store = new TradersLinkAiReadAuditStore({ directory });
+    const request = { ...event("size"), payload: { packet: "candle data" } };
+    const response = { ...event("size", "response"), payload: { body: "{\"text\":\"response\"}" } };
+    assert.equal(store.save(request).saved, true);
+    assert.equal(store.save(response).saved, true);
+    assert.equal(store.save(event("size", "prepared_payload")).saved, true);
+    const before = store.listArchives(0).bytes;
+    const measured = await store.measureCapturedPackets();
+    assert.equal(measured.requests, Buffer.byteLength(JSON.stringify(request)));
+    assert.equal(measured.responses, Buffer.byteLength(JSON.stringify(response)));
+    assert.equal(Object.values(measured).reduce((total, bytes) => total + bytes, 0), before);
+    assert.equal(store.listArchives(0).bytes, before);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});

@@ -1,5 +1,5 @@
-import type { ReviewState } from "./traderslink-ai-read-review-store.js";
-import type { TradersLinkAiReadAuditStore } from "./traderslink-ai-read-audit.js";
+import type { ReviewEvent, ReviewState } from "./traderslink-ai-read-review-store.js";
+import type { AiReadAuditEvent, TradersLinkAiReadAuditStore } from "./traderslink-ai-read-audit.js";
 
 /** Explicitly selected generation only. This does not grant standing access or
  * create a public URL. Immutable source records are never modified by export.
@@ -35,13 +35,19 @@ export function exportAnalysisReview(input: {
       }
     } else if (record) diagnosticStatus = "identity_mismatch";
   } catch { diagnosticStatus = "unavailable"; }
-  const privateKeys = /^(authorization|api_key|apikey|token|access_token|refresh_token|client_secret|password|cookie|set-cookie|bot_token|publisher_token)$/i;
-  const secrets = (input.secrets ?? []).filter((secret) => secret.length >= 8);
-  const encoded = JSON.stringify({
+  const encoded = serializeAnalysisExport({
     version: 1, symbol: review.symbol, cycleId: review.cycleId, generationId,
     cancelled: review.cancelled, selectedEvents, diagnosticStatus, diagnosticCoverage, diagnostic,
     exportNote: "Selected generation history; source hashes reference the full private cycle. Credentials are redacted in this export. Missing historical packets have not been reconstructed.",
-  }, (key, value) => {
+  }, input.secrets);
+  if (Buffer.byteLength(encoded) > 16 * 1024 * 1024) throw new Error("Selected audit export exceeds the response limit.");
+  return JSON.parse(encoded) as Record<string, unknown>;
+}
+
+export function serializeAnalysisExport(value: unknown, knownSecrets: readonly string[] = []): string {
+  const privateKeys = /^(authorization|api_key|apikey|token|access_token|refresh_token|client_secret|password|cookie|set-cookie|bot_token|publisher_token)$/i;
+  const secrets = knownSecrets.filter((secret) => secret.length >= 8);
+  return JSON.stringify(value, (key, value) => {
     if (privateKeys.test(key)) return "[redacted]";
     if (typeof value !== "string") return value;
     let text = value;
@@ -56,6 +62,46 @@ export function exportAnalysisReview(input: {
       } catch { return urlText; }
     });
   });
-  if (Buffer.byteLength(encoded) > 16 * 1024 * 1024) throw new Error("Selected audit export exceeds the response limit.");
-  return JSON.parse(encoded) as Record<string, unknown>;
+}
+
+export function matchStoredAnalysisCaptures(
+  symbol: string,
+  cycles: readonly { cycleId: string; events: readonly ReviewEvent[] }[],
+  diagnostics: Pick<TradersLinkAiReadAuditStore, "read">,
+) {
+  const captures = new Map<string, { generationId: string; status: string; attempts: unknown[] }>();
+  const linkedCycles = cycles.map(cycle => {
+    const draftGenerations = new Map<number, string | null>();
+    for (const event of cycle.events) {
+      const body = event.body;
+      if (body.kind === "original") draftGenerations.set(event.revision, body.generationId);
+      if (body.kind === "edit") {
+        draftGenerations.set(event.revision, draftGenerations.get(body.parentDraft) ?? null);
+      }
+      if (body.kind !== "generation" && body.kind !== "original") continue;
+      const generationId = body.generationId;
+      if (captures.has(generationId)) continue;
+      try {
+        const record = diagnostics.read(generationId);
+        if (record && record.events.some(item => item.symbol !== symbol || item.generationId !== generationId)) {
+          captures.set(generationId, { generationId, status: "identity_mismatch", attempts: [] });
+        } else {
+          const attempts = new Map<string, AiReadAuditEvent[]>();
+          if (record) for (const item of record.events) {
+            const attempt = attempts.get(item.requestId) ?? [];
+            attempt.push(item);
+            attempts.set(item.requestId, attempt);
+          }
+          captures.set(generationId, { generationId,
+            status: record ? "available" : "not_captured_or_expired",
+            attempts: Array.from(attempts, ([requestId, events]) => ({ requestId, events })) });
+        }
+      } catch {
+        captures.set(generationId, { generationId, status: "unavailable", attempts: [] });
+      }
+    }
+    return { ...cycle, analysisVersions: Array.from(draftGenerations, ([revision, generationId]) => ({ revision, generationId })) };
+  });
+  return { version: 1, symbol, cycles: linkedCycles, captures: Array.from(captures.values()),
+    exportNote: "Match analysisVersions.generationId to captures.generationId. Captures are grouped by request ID and credentials are redacted. Missing captures are not reconstructed." };
 }

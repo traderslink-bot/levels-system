@@ -1,3 +1,4 @@
+import type { WatchlistPostAttachments } from "./watchlist-post-attachments.js";
 /** Delivery state is separate from ticker placement and analysis approval. */
 export type MoveReceipt = { channelId: string; messageId: string };
 export type CategoryMove = {
@@ -7,6 +8,7 @@ export type CategoryMove = {
   from: string;
   to: string;
   content: string;
+  attachments?: WatchlistPostAttachments;
   createdAt: number;
   published: boolean;
   notify: boolean;

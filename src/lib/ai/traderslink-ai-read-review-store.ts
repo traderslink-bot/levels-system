@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReviewPublication } from "./traderslink-ai-read-publication-preview.js";
 import { isConfirmedDiscordRejectionStatus } from "../alerts/discord-confirmed-rejection.js";
@@ -41,6 +41,21 @@ function requireDirectory(path: string): void {
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Invalid review directory.");
 }
 
+function hasUnsettledReviewWork(events: readonly ReviewEvent[]): boolean {
+  const pending = new Set<string>();
+  for (const event of events) {
+    const body = event.body;
+    let key: string;
+    if (body.kind === "generation") key = "generation:" + body.generationId;
+    else if (body.kind === "delivery") key = `delivery:${body.approvalRevision}:${body.channel}`;
+    else if (body.kind === "discord_chunk") key = `chunk:${body.approvalRevision}:${body.index}`;
+    else continue;
+    if (body.status === "started") pending.add(key);
+    else pending.delete(key);
+  }
+  return pending.size > 0;
+}
+
 /** Single-writer, append-only review history on the existing durable volume.
  * No diagnostic retention applies. Authentication belongs to the calling API.
  * Exclusive revision files provide compare-and-swap, not a second runtime writer.
@@ -69,22 +84,137 @@ export class TradersLinkAiReadReviewStore {
     const page = names.slice(0, 200);
     const cycles: Array<{ cycleId: string; symbol: string; startedAt: number }> = [];
     for (const name of page) {
-      const directory = join(this.directory, name);
-      requireDirectory(directory);
-      const firstPath = join(directory, eventName(1));
-      // An empty directory can remain after a failed first append. It contains
-      // no accepted review history and must not create a selectable cycle.
-      if (!existsSync(firstPath)) continue;
-      const stat = lstatSync(firstPath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw new Error("Invalid review history metadata.");
-      const event = JSON.parse(readFileSync(firstPath, "utf8")) as ReviewEvent;
-      const { hash, ...unsigned } = event;
-      if (event.version !== 1 || event.revision !== 1 || event.previousHash !== null ||
-          typeof event.cycleId !== "string" || digest(event.cycleId) !== name ||
-          event.body?.kind !== "begin" || !Number.isFinite(event.at) || hash !== digest(json(unsigned))) throw new Error("Review history integrity failure.");
+      const event = this.readCycleOrigin(name);
+      if (!event) continue;
       if (event.body.symbol === symbol) cycles.push({ cycleId: event.cycleId, symbol, startedAt: event.at });
     }
     return { cycles, nextCursor: names.length > page.length ? page.at(-1)! : null };
+  }
+
+  private readCycleOrigin(name: string): (ReviewEvent & { body: Extract<ReviewBody, {kind: "begin"}> }) | null {
+    const directory = join(this.directory, name);
+    requireDirectory(directory);
+    const firstPath = join(directory, eventName(1));
+    // An empty directory can remain after a failed first append. It contains
+    // no accepted review history and must not create a selectable cycle.
+    if (!existsSync(firstPath)) return null;
+    const stat = lstatSync(firstPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw new Error("Invalid review history metadata.");
+    const event = JSON.parse(readFileSync(firstPath, "utf8")) as ReviewEvent;
+    const { hash, ...unsigned } = event;
+    if (event.version !== 1 || event.revision !== 1 || event.previousHash !== null ||
+        typeof event.cycleId !== "string" || digest(event.cycleId) !== name ||
+        event.body?.kind !== "begin" || !Number.isFinite(event.at) || hash !== digest(json(unsigned))) throw new Error("Review history integrity failure.");
+    return event as ReviewEvent & { body: Extract<ReviewBody, {kind: "begin"}> };
+  }
+
+  storedSymbols(): string[] {
+    if (!existsSync(this.directory)) return [];
+    requireDirectory(this.directory);
+    const symbols = new Set<string>();
+    for (const name of readdirSync(this.directory)) {
+      if (!/^[a-f0-9]{64}$/.test(name)) continue;
+      const origin = this.readCycleOrigin(name);
+      if (origin) symbols.add(origin.body.symbol);
+    }
+    return [...symbols];
+  }
+
+  private scanStoredCycles(symbol?: string) {
+    if (!existsSync(this.directory)) return [];
+    requireDirectory(this.directory);
+    return readdirSync(this.directory).filter(name => /^[a-f0-9]{64}$/.test(name)).flatMap(name => {
+      const event = this.readCycleOrigin(name);
+      if (!event || (symbol !== undefined && event.body.symbol !== symbol)) return [];
+      const directory = join(this.directory, name);
+      let bytes = 0;
+      let analysisBytes = 0;
+      let safe = true;
+      const metadata: unknown[] = [];
+      for (const file of readdirSync(directory).sort()) {
+        const path = join(directory, file);
+        const stat = lstatSync(path);
+        if (file === "image-attachments" && stat.isDirectory() && !stat.isSymbolicLink()) {
+          for (const image of readdirSync(path).sort()) {
+            const attachment = lstatSync(join(path, image));
+            if (!attachment.isFile() || attachment.isSymbolicLink() ||
+                !/^analysis-images-\d+(?:-light-two-branding-v3)?\.json$/.test(image)) {
+              safe = false;
+              continue;
+            }
+            bytes += attachment.size;
+            metadata.push([image, attachment.size, attachment.mtimeMs]);
+          }
+        } else if (/^\d{8}\.json$/.test(file) && stat.isFile() && !stat.isSymbolicLink()) {
+          bytes += stat.size;
+          analysisBytes += stat.size;
+          metadata.push([file, stat.size, stat.mtimeMs]);
+        } else safe = false;
+      }
+      return [{ name, cycleId: event.cycleId, symbol: event.body.symbol, bytes, analysisBytes,
+        safe, startedAt: event.at, revision: digest(json(metadata)) }];
+    });
+  }
+
+  listStoredAnalyses(isProtected: (symbol: string) => boolean, offset: number) {
+    const cycles = this.scanStoredCycles();
+    const bySymbol = new Map<string, typeof cycles>();
+    for (const cycle of cycles) {
+      if (isProtected(cycle.symbol)) continue;
+      const group = bySymbol.get(cycle.symbol) ?? [];
+      group.push(cycle);
+      bySymbol.set(cycle.symbol, group);
+    }
+    const removed = Array.from(bySymbol, ([symbol, group]) => ({
+      symbol, cycles: group.length, bytes: group.reduce((total, cycle) => total + cycle.bytes, 0),
+      modified: Math.max(...group.map(cycle => cycle.startedAt)),
+      revision: this.groupRevision(group), deletable: group.every(cycle => cycle.safe),
+    })).sort((left, right) => right.modified - left.modified || left.symbol.localeCompare(right.symbol));
+    return {
+      bytes: cycles.reduce((total, cycle) => total + cycle.bytes, 0),
+      analysisBytes: cycles.reduce((total, cycle) => total + cycle.analysisBytes, 0),
+      removedBytes: removed.reduce((total, ticker) => total + ticker.bytes, 0),
+      count: removed.length,
+      tickers: removed.slice(offset, offset + 25),
+    };
+  }
+
+  private groupRevision(cycles: ReadonlyArray<{ name: string; revision: string }>) {
+    return digest(json(cycles.map(cycle => [cycle.name, cycle.revision]).sort()));
+  }
+
+  exportStoredAnalyses(symbol: string) {
+    return this.scanStoredCycles(symbol)
+      .map(cycle => this.read(cycle.cycleId)).filter((cycle): cycle is ReviewState => cycle !== null)
+      .sort((left, right) => left.events[0]!.at - right.events[0]!.at || left.cycleId.localeCompare(right.cycleId))
+      .map(cycle => ({ cycleId: cycle.cycleId, events: cycle.events.filter(event =>
+        event.body.kind === "original" || event.body.kind === "edit" || event.body.kind === "approve" ||
+        event.body.kind === "begin" || event.body.kind === "generation") }));
+  }
+
+  deleteStoredAnalyses(symbol: string, expectedRevision: string, isProtected: (symbol: string) => boolean) {
+    if (isProtected(symbol)) return false;
+    const cycles = this.scanStoredCycles(symbol);
+    if (!cycles.length || this.groupRevision(cycles) !== expectedRevision || cycles.some(cycle => !cycle.safe)) return false;
+    for (const cycle of cycles) {
+      const state = this.read(cycle.cycleId);
+      if (!state || state.symbol !== symbol || hasUnsettledReviewWork(state.events)) return false;
+    }
+    if (isProtected(symbol)) return false;
+    const moved: Array<{ from: string; to: string }> = [];
+    try {
+      for (const cycle of cycles) {
+        const from = join(this.directory, cycle.name);
+        const to = join(this.directory, ".removed-" + randomUUID());
+        renameSync(from, to);
+        moved.push({ from, to });
+      }
+    } catch (error) {
+      for (const item of moved.reverse()) renameSync(item.to, item.from);
+      throw error;
+    }
+    for (const item of moved) rmSync(item.to, { recursive: true });
+    return true;
   }
 
   read(cycleId: string): ReviewState | null {

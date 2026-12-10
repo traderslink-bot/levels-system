@@ -92,3 +92,13 @@ Discord-preview verification, an allowlisted release through the Coordinator,
 and hosted acceptance. Current-format functionality must remain available.
 Help changes are not needed for this unexposed test prototype; integration must
 update the Watchlist Help guide with the new format and unchanged approval flow.
+
+## December 4 empty target explanation
+
+The saved FGL response contained an empty upside array. The exact input contained a prior $3.30 daily and four-hour low above the $1.48 reference, while its rejection shortlist started at $6.80. The empty-target branch now checks both lows and highs from the supplied daily and four-hour candles. It adds the closest observed higher boundary to the setup as a chart reference and leaves the target list empty. It gives a plain explanation when no reference is available. Existing target rows still use the established supplement path. The regression fixture uses the recorded FGL gap prices and rejects a future candle.
+
+## December 6 post-selloff breakouts and editable prompts
+
+After a drop of at least 20% from a recent observed high, breakout generation uses closed five-minute bars after the selloff low. A local ceiling needs two separate rejections around the same area, with a pullback between them. Unsupported or already-cleared levels may not replace the breakout. Normal selection still applies outside the qualifying selloff. The historical peak remains available to the model as context.
+
+Watchlist Admin manages named prompts and a default per analysis format. The Runtime persists the library and freezes the selected instructions for the generation, including model fallback. Built-in instructions remain available as a starting point and as the fallback when an active custom prompt is removed. Request-time schema details and breakout evidence are attached by the Runtime. No database migration is needed.

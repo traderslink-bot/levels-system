@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { rmSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -276,4 +276,33 @@ test("owner confirmation that the uncertain message is absent allows retry", asy
   await assert.rejects(poster.post("PDSB recap", key));
   assert.equal((await poster.post("PDSB recap", key, { outcome: "not_posted" })).discordMessageId, "message-1");
   assert.equal(sends, 2);
+});
+
+test("reviewed recap attaches the confirmed image only once across multiple chunks", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "reviewed-recap-images-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const requests: RequestInit[] = [];
+  const poster = new ReviewedDailyWatchlistRecapPoster({
+    webhookUrl: "https://example.test/webhook",
+    premiumRoleId: "123456789012345678",
+    receiptPath: join(directory, "receipts.json"),
+    fetchImpl: async (_url, options) => {
+      requests.push(options ?? {});
+      return Response.json({ id: String(requests.length), channel_id: "channel" });
+    },
+  });
+  const body = "### Custom title\n\n" + "x".repeat(2600);
+  const key = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const uploads = { includeGenerated: false, images: [{ mime: "image/jpeg", base64: Buffer.from("ffd8ffdbffd9", "hex").toString("base64") }] };
+  await poster.post(body, key, undefined, uploads);
+  const count = requests.length;
+  assert.ok(count > 1);
+  assert.ok(requests.slice(1).every(request => typeof request.body === "string"));
+  const first = requests[0].body as FormData;
+  assert.match(JSON.parse(String(first.get("payload_json"))).content, /^### Custom title/);
+  assert.equal((first.get("files[0]") as File).type, "image/jpeg");
+  assert.match(String(requests.at(-1)?.body), /@everyone/);
+  await poster.post(body, key, undefined, uploads);
+  assert.equal(requests.length, count);
+  assert.throws(() => poster.post(body, key), /key reuse/);
 });

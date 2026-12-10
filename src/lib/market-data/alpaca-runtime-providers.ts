@@ -12,7 +12,7 @@ type RuntimeFrame = "1m" | "daily" | "4h" | "5m";
 type HistoricalRequest = { symbol: string; timeframe: RuntimeFrame; lookbackBars: number; endTimeMs?: number; acceptedEvidence?: boolean; sessionMode?: "regular" };
 type HistoricalPlan = { plannedBarCount: number; requestStartTimestamp: number; requestEndTimestamp: number };
 type RuntimeUpdate = { symbol: string; timestamp: number; lastPrice: number; bid?: number; ask?: number };
-type AdapterOptions = { url?: string; token?: string; fetcher?: typeof fetch; now?: () => number };
+type AdapterOptions = { url?: string; token?: string; fetcher?: typeof fetch; now?: () => number; overnightEnabled?: () => boolean };
 type RuntimeBar = { time: number; open: number; high: number; low: number; close: number; volume: number };
 
 class RuntimeGateway {
@@ -152,7 +152,11 @@ export class AlpacaRuntimeLivePriceProvider {
   private readonly lastOrder = new Map<string, bigint>();
   private feedHealth: { connected: boolean; checkedAt: number } | null = null;
   getFeedHealth() { return this.feedHealth ? { ...this.feedHealth } : null; }
-  constructor(options: AdapterOptions = {}) { this.gateway = new RuntimeGateway(options); }
+  private readonly overnightEnabled: () => boolean;
+  constructor(options: AdapterOptions = {}) {
+    this.gateway = new RuntimeGateway(options);
+    this.overnightEnabled = options.overnightEnabled ?? (() => false);
+  }
   async start(entries: { symbol: string; active: boolean }[], onUpdate: (update: RuntimeUpdate) => void) {
     await this.stop();
     const symbols = [...new Set(entries.filter(entry => entry.active).map(entry => entry.symbol.trim().toUpperCase()))];
@@ -163,7 +167,7 @@ export class AlpacaRuntimeLivePriceProvider {
       const timestamp = Date.parse(trade.t ?? ""), now = this.gateway.now();
       if (!Number.isFinite(timestamp) || timestamp > now + 2000) return;
       const source = sessionKey(timestamp), current = sessionKey(now);
-      if (current.session === "overnight") { if (now - timestamp > 8 * 3600_000 || source.session !== "overnight") return; }
+      if (current.session === "overnight") { if (!this.overnightEnabled() || now - timestamp > 8 * 3600_000 || source.session !== "overnight") return; }
       else if (source.date !== current.date || source.session !== current.session) return;
       const nextOrder = order ?? BigInt(timestamp) * 1_000_000n;
       if (nextOrder <= (this.lastOrder.get(symbol) ?? 0n)) return;
@@ -184,13 +188,15 @@ export class AlpacaRuntimeLivePriceProvider {
       }, 1000);
       modeTimer.unref();
       try {
-        if (overnight) {
+        if (overnight && !this.overnightEnabled()) {
+          this.feedHealth = { connected: false, checkedAt: this.gateway.now() };
+        } else if (overnight) {
           const remaining = [...symbols];
           let available = false;
           await Promise.all(Array.from({ length: Math.min(4, symbols.length) }, async () => {
-            while (remaining.length && generation === this.generation && !signal.aborted) {
+            while (remaining.length && generation === this.generation && !signal.aborted && this.overnightEnabled()) {
               const symbol = remaining.shift()!;
-              try { const data = await this.gateway.get("overnight", new URLSearchParams({ symbol }), signal); if (data.feed === "boats" && !signal.aborted) { available = true; if (generation === this.generation) this.feedHealth = { connected: true, checkedAt: this.gateway.now() }; publish(symbol, data.trade); } } catch { /* Retain last accepted value. */ }
+              try { const data = await this.gateway.get("overnight", new URLSearchParams({ symbol }), signal); if (data.feed === "boats" && !signal.aborted && this.overnightEnabled()) { available = true; if (generation === this.generation) this.feedHealth = { connected: true, checkedAt: this.gateway.now() }; publish(symbol, data.trade); } } catch { /* Retain last accepted value. */ }
             }
           }));
           if (!available && generation === this.generation) this.feedHealth = { connected: false, checkedAt: this.gateway.now() };

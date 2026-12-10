@@ -142,11 +142,14 @@ test('the overnight destination receives saved owner copy and existing links',as
  const entry={active:true,activatedAt:100,watchlistGroup:'main',publicationReview:{cycleId:'cycle'}};
  const review:any={events:[{revision:1,body:{kind:'approve',publication:{discordWatchlistGroup:'main'}}},{revision:2,body:{kind:'delivery',channel:'website',status:'acknowledged',approvalRevision:1}}]};
  let saved:any, sent:string|undefined;
+ const image={mime:'image/jpeg' as const,base64:Buffer.from('ffd8ffdbffd9','hex').toString('base64')};
  const store={read:()=>saved?[saved]:[],get:()=>saved,save:(value:any)=>{saved=value;}};
  const service=new CategoryMoveService({entry:()=>entry,review:()=>review,place:async(_symbol,to)=>{entry.watchlistGroup=to;},
-  send:async message=>{assert.equal(message.watchlistGroup,'top_watches:2026-11-17');sent=message.content;return receipt;},verify:async()=>assert.fail('unexpected verify')},store as any);
- const result=await service.execute({symbol:'TEST',id:'move',to:'top_watches:2026-11-17',notify:true,deleteSource:true,actor:'owner',discordText:'My overnight notes\nWatch how volume develops.'});
+  send:async message=>{assert.equal(message.watchlistGroup,'top_watches:2026-11-17');sent=message.content;assert.equal(message.attachments?.[0]?.filename,'TEST-upload-1.jpg');
+   assert.equal(Buffer.from(message.attachments![0].bytes).toString('base64'),image.base64);return receipt;},verify:async()=>assert.fail('unexpected verify')},store as any);
+ const result=await service.execute({symbol:'TEST',id:'move',to:'top_watches:2026-11-17',notify:true,deleteSource:true,actor:'owner',discordText:'My overnight notes\nWatch how volume develops.',attachments:{images:[image],includeGenerated:false}});
  assert.equal(result.destination,'confirmed');
+ assert.deepEqual(saved.attachments,{images:[image],includeGenerated:false});
  assert.match(sent??'',/^### My overnight notes\nWatch how volume develops\./);
  assert.match(sent??'',/\/watchlist\/TEST/);
  assert.doesNotMatch(sent??'',/See the analysis for potential setups/);

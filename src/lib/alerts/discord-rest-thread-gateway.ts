@@ -598,7 +598,7 @@ export class DiscordRestThreadGateway implements DiscordThreadGateway {
     await this.verifyWebhookDestination();
     const nonce = createHash("sha256").update(chunk.deliveryKey).digest("hex").slice(0, 25);
     const attachments = chunk.attachments ?? [];
-    if (attachments.length > 3 || attachments.some(file => !/^[A-Z][A-Z0-9.-]*-analysis-[123]\.png$/.test(file.filename)
+    if (attachments.length > 5 || attachments.some(file => !/^[A-Z][A-Z0-9.-]*-(?:analysis-[123]\.png|upload-[12]\.(?:png|jpg))$/.test(file.filename)
       || !file.bytes.length || file.bytes.length > 4_000_000 || file.description.length > 1024)) {
       throw new Error("Invalid analysis image attachment");
     }
@@ -613,7 +613,7 @@ export class DiscordRestThreadGateway implements DiscordThreadGateway {
     if (attachments.length) {
       body = new FormData();
       body.append("payload_json", JSON.stringify(payload));
-      attachments.forEach((file, index) => (body as FormData).append(`files[${index}]`, new Blob([new Uint8Array(file.bytes)], { type: "image/png" }), file.filename));
+      attachments.forEach((file, index) => (body as FormData).append(`files[${index}]`, new Blob([new Uint8Array(file.bytes)], { type: file.filename.endsWith(".jpg") ? "image/jpeg" : "image/png" }), file.filename));
     }
     const message = await this.request<DiscordMessageResponse>(`/channels/${this.watchlistChannelId}/messages`, {
       method: "POST",

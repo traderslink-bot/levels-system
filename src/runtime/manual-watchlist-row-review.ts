@@ -119,13 +119,38 @@ li.watchlist-control-row > .entry-main > .entry-title > strong:first-child { col
       dialog.setAttribute('aria-label',symbol+' — Edit Watchlist channel post');
       const title=document.createElement('h2');title.textContent=symbol+' — Edit Watchlist channel post';
       const description=document.createElement('p');description.textContent='This edits the Watchlist channel post. Free Chat has a separate preview and message.';
-      const text=document.createElement('textarea');text.rows=8;text.style.width='100%';text.setAttribute('aria-label','Discord post text');text.disabled=true;
-      const fixed=document.createElement('p');fixed.style.whiteSpace='pre-wrap';
+      const postTitle=freeChatTitleField('',()=>markChanged());
+      const bodyLabel=document.createElement('label');bodyLabel.textContent='Post message';
+      const text=document.createElement('textarea');text.rows=5;text.style.width='100%';text.setAttribute('aria-label','Discord post message');text.disabled=true;
+      bodyLabel.append(text);
+      const fixed=document.createElement('section');
+      const previewTitle=document.createElement('h3');previewTitle.textContent='Post preview';
+      const previewHeading=document.createElement('strong');
+      const previewBody=document.createElement('p');previewBody.style.whiteSpace='pre-wrap';
+      fixed.append(previewTitle,previewHeading,previewBody);
+      const compose=()=>[postTitle.input.value.trim(),text.value.trim()].filter(Boolean).join('\n');
+      const loadCopy=value=>{
+        const [heading,...lines]=value.split('\n');
+        postTitle.input.value=heading.replace(/^#{1,3} /,'');
+        text.value=lines.join('\n');
+      };
+      let markChanged=()=>{};
+      const uploads=freeChatUploads(()=>markChanged());
+      uploads.configure(true,false,true);
+      const generatedLabel=document.createElement('label');generatedLabel.hidden=true;
+      const includeGenerated=document.createElement('input');includeGenerated.type='checkbox';
+      includeGenerated.style.width='auto';includeGenerated.disabled=true;
+      generatedLabel.append(includeGenerated,' Include generated analysis images');
+      const generatedPreview=document.createElement('div');
+      const extraChunks=document.createElement('div');
+      fixed.append(extraChunks,generatedPreview,uploads.container);
+      const attachmentChoice=()=>({images:uploads.value(),includeGenerated:includeGenerated.checked});
+      postTitle.input.disabled=true;
       const status=document.createElement('p');status.setAttribute('role','status');
       const use=document.createElement('button');use.type='button';use.textContent='Save text';use.disabled=true;
       const reset=document.createElement('button');reset.type='button';reset.textContent='Reset to generated text';reset.disabled=true;
       const close=document.createElement('button');close.type='button';close.textContent='Close';close.onclick=()=>dialog.close();
-      dialog.append(title,description,text,fixed,status,use,reset,close);document.body.append(dialog);dialog.showModal();
+      dialog.append(title,description,postTitle.label,bodyLabel,fixed,status,use,reset,close);document.body.append(dialog);dialog.showModal();
       dialog.addEventListener('cancel', event=>{if(close.disabled)event.preventDefault();});
       const position=trackWatchlistDialogPosition(dialog);
       dialog.addEventListener('close',()=>dialog.remove());
@@ -134,31 +159,64 @@ li.watchlist-control-row > .entry-main > .entry-title > strong:first-child { col
         if(!dialog.isConnected)return;
         let revision=generated.revision;
         const pending = kind==='move' ? pendingMoveText.get(key) : undefined;
-        text.value=pending?.text??generated.draftText??generated.text;text.maxLength=generated.maxLength;
-        fixed.textContent='Links and notification tags stay unchanged:'+generated.suffix;
-        const validate=()=>{status.textContent=text.value.length+' / '+generated.maxLength+' characters. This does not send a post.';use.disabled=!text.value.trim()||text.value.length>generated.maxLength||/@(everyone|here)\b|<@/i.test(text.value);};
-        text.disabled=reset.disabled=false;
-        const markChanged=()=>{
+        loadCopy(pending?.text??generated.draftText??generated.text);
+        const savedAttachments=pending?.attachments??generated.attachments;
+        uploads.load(savedAttachments?.images);
+        includeGenerated.checked=kind==='analysis'&&(savedAttachments?.includeGenerated??true);
+        generatedLabel.hidden=kind!=='analysis';
+        dialog.insertBefore(generatedLabel,fixed);
+        for(const chunk of generated.followingChunks??[]){
+          const item=document.createElement('p');item.style.whiteSpace='pre-wrap';item.textContent=chunk;extraChunks.append(item);
+        }
+        const showGenerated=()=>{generatedPreview.hidden=!includeGenerated.checked;};
+        includeGenerated.onchange=()=>{showGenerated();markChanged();};
+        showGenerated();
+        if(kind==='analysis'){
+          generatedPreview.textContent='Loading generated images…';
+          void request('/discord-text?symbol='+encodeURIComponent(symbol)+'&kind=analysis&generatedImages=1').then(result=>{
+            generatedPreview.replaceChildren();
+            for(const file of result.images??[]){
+              const image=document.createElement('img');image.alt=file.description;
+              image.src='data:image/png;base64,'+file.base64;
+              image.style.maxWidth='100%';generatedPreview.append(image);
+            }
+            if(!generatedPreview.firstChild)generatedPreview.textContent='No generated images available.';
+          }).catch(()=>{generatedPreview.textContent='Generated image preview unavailable.';});
+        }
+        const invalid=()=>!postTitle.input.value.trim()||compose().length+4>generated.maxLength||/@(everyone|here)\b|<@/i.test(compose());
+        const validate=()=>{
+          previewHeading.textContent=postTitle.input.value.trim();
+          previewBody.textContent=text.value.trim()+generated.suffix;
+          status.textContent=(compose().length+4)+' / '+generated.maxLength+' characters.';
+          use.disabled=invalid();
+        };
+        postTitle.input.disabled=text.disabled=reset.disabled=includeGenerated.disabled=false;
+        uploads.configure(true,false,false);
+        markChanged=()=>{
           validate();
           if(kind==='move'){
-            pendingMoveText.set(key,{symbol,kind,to,identity:generated.identity,revision:pending ? pending.revision : revision,text:text.value});
+            pendingMoveText.set(key,{symbol,kind,to,identity:generated.identity,revision:pending ? pending.revision : revision,text:compose(),attachments:attachmentChoice()});
             status.textContent+=' Edits will be saved before the move posts.';
-          }else status.textContent+=' Unsaved changes—select Save text.';
+          }else status.textContent+=' Unsaved changes. Select Save text.';
         };
         text.oninput=markChanged;
         const save=async(value)=>{
-          use.disabled=reset.disabled=text.disabled=close.disabled=true;status.textContent='Saving post text…';
+          if(uploads.busy())return;
+          uploads.configure(true,false,true);
+          use.disabled=reset.disabled=includeGenerated.disabled=postTitle.input.disabled=text.disabled=close.disabled=true;status.textContent='Saving post text…';
           try{
-            const result=await request('/discord-text',{symbol,kind,to,identity:generated.identity,revision,text:value});
+            const result=await request('/discord-text',{symbol,kind,to,identity:generated.identity,revision,text:value,...(value===null?{}:{attachments:attachmentChoice()})});
             if(kind==='move')pendingMoveText.delete(key);
-            revision=result.revision;text.value=result.draftText??result.text;validate();
+            revision=result.revision;loadCopy(result.draftText??result.text);
+            uploads.load(result.attachments?.images);
+            includeGenerated.checked=kind==='analysis'&&(result.attachments?.includeGenerated??true);showGenerated();validate();
             status.textContent='Saved. This text will be used when you notify users.';
           }
           catch(error){status.textContent=String(error.message||error);}
-          finally{text.disabled=reset.disabled=close.disabled=false;use.disabled=!text.value.trim()||text.value.length>generated.maxLength||/@(everyone|here)\b|<@/i.test(text.value);}
+          finally{uploads.configure(true,false,false);postTitle.input.disabled=text.disabled=reset.disabled=close.disabled=includeGenerated.disabled=false;use.disabled=invalid();}
         };
         reset.onclick=()=>save(null);
-        use.onclick=()=>save(text.value);if(pending)markChanged();else validate();position();
+        use.onclick=()=>save(compose());if(pending)markChanged();else validate();position();
       }catch(error){status.textContent=String(error.message||error);}
     }
   };
@@ -174,14 +232,106 @@ li.watchlist-control-row > .entry-main > .entry-title > strong:first-child { col
   const freeChatApprovalDrafts = new Map();
   const freeChatApprovalImages = new Map();
   const confirmedFreeChatCopies = new Map();
-  function freeChatImageChoice(preview, selected, changed) {
+  function freeChatImageChoice(preview, selected, changed, previewPath) {
     const label=document.createElement('label'), input=document.createElement('input'), note=document.createElement('p');
     input.type='checkbox'; input.style.width='auto'; input.setAttribute('aria-label','Include analysis images');
     input.checked=preview.canIncludeImages===true&&selected===true; input.disabled=preview.canIncludeImages!==true;
     label.append(input,document.createTextNode(' Include analysis images'));
-    const render=()=>{note.textContent=input.checked?'Images selected, if available.':'Text-only post.';};
+    const thumbnails=document.createElement('div');
+    let loaded=false;
+    const render=()=>{
+      note.textContent=input.checked?'Generated analysis images':'Generated analysis images are off.';
+      thumbnails.hidden=!input.checked;
+      if(!input.checked||loaded||!previewPath)return;
+      loaded=true;thumbnails.textContent='Loading generated images…';
+      void request(previewPath).then(result=>{
+        thumbnails.replaceChildren();
+        for(const file of result.images??[]){
+          const image=document.createElement('img');image.alt=file.description;
+          image.src='data:image/png;base64,'+file.base64;image.style.maxWidth='100%';
+          thumbnails.append(image);
+        }
+        if(!thumbnails.firstChild)thumbnails.textContent='No generated images available.';
+      }).catch(()=>{loaded=false;thumbnails.textContent='Generated image preview unavailable.';});
+    };
     input.onchange=()=>{render();changed?.(input.checked);};render();
-    return {label,input,note,render};
+    return {label,input,note,thumbnails,render};
+  }
+  function freeChatUploads(changed) {
+    const container = document.createElement('section');
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'image/png,image/jpeg'; input.multiple = true;
+    label.append('Add images', input);
+    const thumbnails = document.createElement('div');
+    const status = document.createElement('p'); status.setAttribute('role','status');
+    const confirmationLabel = document.createElement('label');
+    const confirm = document.createElement('input');
+    confirm.type = 'checkbox'; confirm.style.width = 'auto';
+    confirmationLabel.append(confirm, ' Include my uploaded images. I’ve checked that they contain no Premium-only information.');
+    container.append(confirmationLabel, label, thumbnails, status);
+    let files = [], available = false, restricted = false, disabled = false, pending = false;
+    const canInclude = () => available && (!restricted || confirm.checked);
+    confirm.onchange = render;
+    function render() {
+      container.hidden = !available;
+      confirmationLabel.hidden = !restricted;
+      confirm.disabled = disabled || pending;
+      label.hidden = thumbnails.hidden = !canInclude();
+      input.disabled = disabled || pending || !canInclude() || files.length >= 2;
+      thumbnails.replaceChildren(...files.map((file, index) => {
+        const row = document.createElement('div');
+        const image = document.createElement('img');
+        image.src = 'data:' + file.mime + ';base64,' + file.base64;
+        image.alt = 'Attachment ' + (index + 1);
+        image.style.maxWidth = '180px'; image.style.maxHeight = '120px';
+        const remove = document.createElement('button'); remove.type = 'button';
+        remove.textContent = 'Remove image ' + (index + 1); remove.disabled = disabled;
+        remove.onclick = () => { files.splice(index, 1); render(); changed?.(); };
+        row.append(image, remove);
+        return row;
+      }));
+    }
+    input.onchange = async () => {
+      const selected = Array.from(input.files ?? []);
+      input.value = '';
+      status.textContent = '';
+      if (selected.length + files.length > 2 || selected.some(file =>
+        !['image/png','image/jpeg'].includes(file.type) || file.size > 524288 || file.size === 0)) {
+        status.textContent = 'Choose up to two PNG or JPEG images, 512 KB each.';
+        return;
+      }
+      pending = true; render();
+      try {
+        const uploads = await Promise.all(selected.map(async file => {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          let binary = '';
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          return {mime:file.type, base64:btoa(binary)};
+        }));
+        if (canInclude() && !disabled) files.push(...uploads);
+      } catch { status.textContent = 'Could not read the images. Choose them again.'; }
+      finally { pending = false; render(); changed?.(); }
+    };
+    return {
+      container,
+      busy: () => pending,
+      value: () => canInclude() ? files : [],
+      optedIn: () => restricted && confirm.checked,
+      load(value, optedIn) { files = Array.isArray(value) ? value.slice() : []; confirm.checked = optedIn === true; render(); },
+      configure(visible, requireConfirmation, locked) {
+        available = visible; restricted = requireConfirmation === true; disabled = locked;
+        render();
+      },
+    };
+  }
+  function freeChatTitleField(value, onInput) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'text'; input.maxLength = 150; input.value = value ?? '';
+    input.oninput = onInput;
+    label.append('Post title', input);
+    return {label,input};
   }
   window.watchlistConfirmedFreeChatCopy = (symbol) => confirmedFreeChatCopies.get(symbol);
   window.watchlistConfirmFreeChat = async (symbol, mode, approvalRevision, moveTo) => {
@@ -198,12 +348,13 @@ li.watchlist-control-row > .entry-main > .entry-title > strong:first-child { col
       dialog.className = 'watchlist-free-chat-preview';
       dialog.setAttribute('aria-label','Free Chat preview');
       const title = document.createElement('h2'); title.textContent = 'Free Chat preview';
-      const editable = mode === 'approval';
+      const editable = mode === 'approval' || mode === 'move';
       const key = JSON.stringify([symbol,result.cycleId,result.draftRevision,result.preview.visibilityKey]);
       const inputLabel = document.createElement('label');inputLabel.textContent='Post message';
       const input = document.createElement('textarea');input.className='watchlist-free-chat-message';input.maxLength=1200;input.setAttribute('aria-label','Free Chat post message');
       input.value = result.savedMessage ?? freeChatApprovalDrafts.get(key) ?? result.preview.defaultMessage ?? '';
       inputLabel.appendChild(input);inputLabel.hidden=!editable;
+      const postTitle = freeChatTitleField(result.savedTitle ?? result.preview.heading.replace(/^\*\*|\*\*$/g,''), () => renderEditedPreview());
       const content = document.createElement('p');
       content.className = 'watchlist-free-chat-preview-copy';
       const heading = result.preview.content.match(/^\*\*(.+)\*\*/);
@@ -214,22 +365,26 @@ li.watchlist-control-row > .entry-main > .entry-title > strong:first-child { col
       const renderEditedPreview = () => {
         if (!editable) return;
         freeChatApprovalDrafts.set(key,input.value);
-        const title = document.createElement('strong');title.textContent=result.preview.heading.replace(/^\*\*|\*\*$/g,'');
+        const title = document.createElement('strong');title.textContent=postTitle.input.value.trim() || result.preview.heading.replace(/^\*\*|\*\*$/g,'');
         content.replaceChildren(title,document.createTextNode((input.value.trim() ? '\n\n'+input.value.trim() : '')+'\n\n'+result.preview.footer));
       };
       input.oninput=renderEditedPreview;renderEditedPreview();
       const images=freeChatImageChoice(result.preview,result.savedMessage!==undefined?result.savedIncludeImages:freeChatApprovalImages.get(key)??false,
-        value=>{if(editable)freeChatApprovalImages.set(key,value);});
+        value=>{if(editable)freeChatApprovalImages.set(key,value);},
+        mode==='approval'?'/discord-text?kind=analysis&generatedImages=1&symbol='+encodeURIComponent(symbol):'/x-post?previewImages=1&symbol='+encodeURIComponent(symbol));
+      const attachments = freeChatUploads();
+      attachments.configure(editable, result.preview.requiresOwnImageConfirmation, false);
+      attachments.load(result.savedImages, result.savedIncludeOwnImages);
       const message = document.createElement('p'); message.textContent = 'Premium settings are checked again at delivery.';
       const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'secondary';
       cancel.textContent = 'Cancel'; cancel.autofocus = true; cancel.onclick = () => dialog.close();
       const send = document.createElement('button'); send.type = 'button'; send.textContent = 'Confirm Free Chat post';
-      send.onclick = () => dialog.close('send');
+      send.onclick = () => { if (!attachments.busy()) dialog.close('send'); };
       const actions = document.createElement('div'); actions.className = 'watchlist-free-chat-preview-actions';
       actions.append(cancel, send);
-      dialog.append(title, ...(editable ? [inputLabel] : []), content, images.label, images.note, message, actions);
+      dialog.append(title, ...(editable ? [postTitle.label,inputLabel] : []), content, images.label, images.note, images.thumbnails, attachments.container, message, actions);
       dialog.addEventListener('close', () => {
-        if (dialog.returnValue === 'send') confirmedFreeChatCopies.set(symbol,{message:input.value.trim(),visibilityKey:result.preview.visibilityKey,draftRevision:result.draftRevision,cycleId:result.cycleId,includeImages:images.input.checked});
+        if (dialog.returnValue === 'send') confirmedFreeChatCopies.set(symbol,{title:postTitle.input.value.trim() === result.preview.heading.replace(/^\*\*|\*\*$/g,'') ? undefined : postTitle.input.value.trim(),message:input.value.trim(),visibilityKey:result.preview.visibilityKey,draftRevision:result.draftRevision,cycleId:result.cycleId,includeImages:images.input.checked,images:attachments.value(),includeOwnImages:attachments.optedIn()});
         dialog.remove(); resolve(dialog.returnValue === 'send');
       });
       document.body.append(dialog); dialog.showModal(); trackWatchlistDialogPosition(dialog);
@@ -266,7 +421,28 @@ function attachX(entry, actions, state, more = actions) {
   async function openX(forApproval) {
     const dialog=document.createElement('dialog'); dialog.style.cssText='width:min(580px,90vw);max-height:85vh;overflow:auto';
     const title=document.createElement('h2');title.textContent=entry.symbol+' — Post to X';
-    const label=document.createElement('label');label.textContent='X caption';
+    const postTitle=freeChatTitleField('',()=>changed());
+    const label=document.createElement('label');label.textContent='Post message';
+    const preview=document.createElement('section');preview.setAttribute('aria-label','X post preview');
+    const previewCopy=document.createElement('p');previewCopy.style.whiteSpace='pre-wrap';
+    const previewImages=document.createElement('div');
+    const uploads=freeChatUploads(()=>renderImages());uploads.configure(true,false,false);
+    const generatedLabel=document.createElement('label');
+    const generatedChoice=document.createElement('input');generatedChoice.type='checkbox';generatedChoice.style.width='auto';
+    generatedLabel.append(generatedChoice,' Include generated analysis images');
+    preview.append(previewCopy,previewImages,uploads.container);
+    const caption=()=>[postTitle.input.value.trim(),text.value.trim()].filter(Boolean).join('\n');
+    const attachmentChoice=()=>({ images:uploads.value(),includeGenerated:generatedChoice.checked });
+    let generatedImages=[];
+    function renderImages(){
+      previewImages.replaceChildren();
+      if(!generatedChoice.checked)return;
+      for(const file of generatedImages.slice(0,4-uploads.value().length)){
+        const image=document.createElement('img');image.alt=file.description;image.src='data:image/png;base64,'+file.base64;
+        image.style.maxWidth='100%';previewImages.append(image);
+      }
+    }
+    generatedChoice.onchange=renderImages;
     const text=document.createElement('textarea');text.rows=5;text.style.width='100%';text.setAttribute('aria-label','X caption');label.append(text);
     const counter=document.createElement('p');counter.setAttribute('aria-live','polite');counter.textContent='Checking characters…';
     const status=document.createElement('p');status.setAttribute('role','status');status.textContent='Loading…';
@@ -274,25 +450,34 @@ function attachX(entry, actions, state, more = actions) {
     const check=document.createElement('button');check.type='button';check.textContent='Refresh delivery status';
     const retry=document.createElement('button');retry.type='button';retry.textContent='Retry X post';retry.hidden=true;
     const close=document.createElement('button');close.type='button';close.textContent='Close';close.onclick=()=>dialog.close();
-    dialog.append(title,label,counter,status,submit,retry,check,close);document.body.append(dialog);dialog.showModal();
+    dialog.append(title,postTitle.label,label,generatedLabel,preview,counter,status,submit,retry,check,close);document.body.append(dialog);dialog.showModal();
     const position=()=>{if(window.parent===window||!window.frameElement)return;const f=window.frameElement.getBoundingClientRect(),top=Math.max(0,-f.top),bottom=Math.min(window.innerHeight,window.parent.innerHeight-f.top);dialog.style.position='fixed';dialog.style.margin='0 auto';dialog.style.left='0';dialog.style.right='0';dialog.style.maxHeight=Math.max(120,bottom-top-24)+'px';dialog.style.top=Math.max(top+12,top+(bottom-top-dialog.offsetHeight)/2)+'px';};
     position();window.parent.addEventListener('scroll',position,true);window.parent.addEventListener('resize',position);
     let current=null,valid=false,version=0,timer=null,busy=false,selectionChanged=false;
     dialog.addEventListener('close',()=>{clearTimeout(timer);version++;window.parent.removeEventListener('scroll',position,true);window.parent.removeEventListener('resize',position);dialog.remove();});
     const enable=()=>{submit.disabled=busy||selectionChanged||!valid||!current?.configured||(!forApproval&&!current?.approvalRevision)||(!forApproval&&current.posts.some(p=>p.approvalRevision===current.approvalRevision));};
-    const count=async()=>{const v=++version;valid=false;enable();try{const r=await request('/x-post',{action:'count',caption:text.value});if(v!==version||!dialog.isConnected)return;valid=r.valid;counter.textContent=r.count+' / '+r.limit+' characters';counter.style.color=r.count>r.limit||!r.valid?'#ef5350':'';enable();}catch{if(v===version){counter.textContent='Character count unavailable. Try again.';valid=false;enable();}}};
-    text.oninput=()=>{version++;valid=false;enable();counter.textContent='Checking characters…';clearTimeout(timer);timer=setTimeout(count,200);};
+    const count=async()=>{const v=++version;valid=false;enable();try{const r=await request('/x-post',{action:'count',caption:caption()});if(v!==version||!dialog.isConnected)return;valid=r.valid;counter.textContent=r.count+' / '+r.limit+' characters';counter.style.color=r.count>r.limit||!r.valid?'#ef5350':'';enable();}catch{if(v===version){counter.textContent='Character count unavailable. Try again.';valid=false;enable();}}};
+    function changed(){previewCopy.textContent=caption();version++;valid=false;enable();counter.textContent='Checking characters…';clearTimeout(timer);timer=setTimeout(count,200);}
+    text.oninput=changed;
     const show=()=>{status.textContent=current.posts[0]?.message || (forApproval?'Only posts to X after you approve this analysis.':'Posts the latest published analysis images.');retry.hidden=!current.posts[0]?.canRetry;enable();position();};
     try {
       current=await request('/x-post?symbol='+encodeURIComponent(entry.symbol));
-      text.value=forApproval?(xChoices.get(choiceKey)?.caption || current.nextCaption):current.caption;
+      const saved=forApproval?xChoices.get(choiceKey):undefined;
+      const [first,...lines]=(saved?.caption || (forApproval?current.nextCaption:current.caption)).split('\n');
+      postTitle.input.value=first;text.value=lines.join('\n');previewCopy.textContent=caption();
+      generatedChoice.checked=saved?.attachments?.includeGenerated??true;uploads.load(saved?.attachments?.images);
+      const imagePath=forApproval
+        ? '/discord-text?kind=analysis&generatedImages=1&symbol='+encodeURIComponent(entry.symbol)
+        : '/x-post?previewImages=1&symbol='+encodeURIComponent(entry.symbol);
+      void request(imagePath).then(result=>{generatedImages=result.images??[];renderImages();})
+        .catch(()=>{if(generatedChoice.checked)previewImages.textContent='Generated image preview unavailable.';});
       if(!current.configured)status.textContent='Buffer X connection is not configured yet.';
       else show();await count();position();
       submit.onclick=async()=>{
-        if(!valid||busy||selectionChanged)return;
-        if(forApproval){xChoices.set(choiceKey,{caption:text.value,enabled:true});window.dispatchEvent(new Event('watchlist-review-updated'));dialog.close();return;}
+        if(!valid||busy||selectionChanged||uploads.busy())return;
+        if(forApproval){xChoices.set(choiceKey,{caption:caption(),attachments:attachmentChoice(),enabled:true});window.dispatchEvent(new Event('watchlist-review-updated'));dialog.close();return;}
         busy=true;enable();
-        try {current=await request('/x-post',{action:'send',symbol:entry.symbol,cycleId:current.cycleId,approvalRevision:current.approvalRevision,caption:text.value});show();}
+        try {current=await request('/x-post',{action:'send',symbol:entry.symbol,cycleId:current.cycleId,approvalRevision:current.approvalRevision,caption:caption(),attachments:attachmentChoice()});show();}
         catch(error){status.textContent=String(error.message||error);}
         finally {busy=false;enable();}
       };
@@ -362,7 +547,9 @@ function attachX(entry, actions, state, more = actions) {
       const message = document.createElement('textarea'); message.className = 'watchlist-free-chat-message'; message.maxLength = 1200;
       messageLabel.append(document.createTextNode('Post message'),message);
       const privacy = document.createElement('p');
-      preview.append(messageLabel,privacy,copy);
+      const postTitle = freeChatTitleField(undefined, () => renderPreview());
+      const attachments = freeChatUploads();
+      preview.append(postTitle.label,messageLabel,privacy,copy,attachments.container);
       const label = document.createElement('label');
       const automatic = document.createElement('input'); automatic.type = 'checkbox'; automatic.disabled = true; automatic.style.width = 'auto'; automatic.setAttribute('aria-label','Automatically post analysis updates to Free Chat');
       label.append(automatic,document.createTextNode(' Automatically post analysis updates to Free Chat'));
@@ -388,11 +575,11 @@ function attachX(entry, actions, state, more = actions) {
         preview.hidden = !value;
         if (!value) return;
         const title = document.createElement('strong');
-        title.textContent = value.heading.replace(/^\*\*|\*\*$/g,'');
+        title.textContent = postTitle.input.value.trim() || value.heading.replace(/^\*\*|\*\*$/g,'');
         copy.replaceChildren(title,document.createTextNode((message.value.trim() ? '\n\n'+message.value.trim() : '')+'\n\n'+value.footer));
         privacy.textContent = value.visibilityKey[0] === '1' ? 'Leave out the ticker, company name, and any details that identify it.' : '';
         privacy.hidden = !privacy.textContent;
-        if(!images) {images=freeChatImageChoice(value,current.savedIncludeImages===true);preview.append(images.label,images.note);}
+        if(!images) {images=freeChatImageChoice(value,current.savedIncludeImages===true,undefined,'/x-post?previewImages=1&symbol='+encodeURIComponent(entry.symbol));preview.append(images.label,images.note,images.thumbnails);}
         images.input.disabled=working||!canSend()||value.canIncludeImages!==true;
         if(value.canIncludeImages!==true)images.input.checked=false;
         images.render();
@@ -403,6 +590,8 @@ function attachX(entry, actions, state, more = actions) {
         send.disabled = working || !canSend();
         send.textContent = current?.delivery?.state === 'failed' ? 'Retry Free Chat post' : 'Confirm Free Chat post';
         message.disabled = send.disabled;
+        postTitle.input.disabled = send.disabled;
+        attachments.configure(!!current?.preview, current?.preview?.requiresOwnImageConfirmation, send.disabled);
         if(images)images.input.disabled=send.disabled||current?.preview?.canIncludeImages!==true;
       };
       const renderReceipt = () => {
@@ -470,19 +659,21 @@ function attachX(entry, actions, state, more = actions) {
         // A duplicate request can return the already queued immutable copy.
         // Display that copy, never the later text that was not queued.
         if (current.delivery) {
+          attachments.load(current.savedImages, current.savedIncludeOwnImages);
+          postTitle.input.value = current.savedTitle ?? current.preview?.heading.replace(/^\*\*|\*\*$/g,'') ?? '';
           message.value = current.savedMessage ?? current.preview?.defaultMessage ?? '';
           if(images)images.input.checked=current.savedIncludeImages===true&&current.preview?.canIncludeImages===true;
         }
         renderPreview(); renderReceipt(); checksLeft = 30; scheduleCheck();
       };
       send.onclick = async () => {
-        if (working || !canSend()) return;
+        if (working || !canSend() || attachments.busy()) return;
         const selected = {cycleId:current.cycleId,approvalRevision:current.approvalRevision};
         working = true; syncControls(); status.textContent = 'Queuing Free Chat post…';
         try {
           const result = await request('/free-chat',{
             action:'send', symbol:entry.symbol,cycleId:current.cycleId,approvalRevision:current.approvalRevision,
-            visibilityKey:current.preview.visibilityKey,message:message.value,includeImages:images?.input.checked===true,
+            visibilityKey:current.preview.visibilityKey,title:postTitle.input.value.trim() === current.preview.heading.replace(/^\*\*|\*\*$/g,'') ? undefined : postTitle.input.value.trim(),message:message.value,includeImages:images?.input.checked===true,images:attachments.value(),includeOwnImages:attachments.optedIn(),
           });
           if (!stopping) adoptSendResult(result,selected);
         } catch (error) {
@@ -504,7 +695,10 @@ function attachX(entry, actions, state, more = actions) {
       try {
         current = await request(path);
         if (!stopping) {
-          automatic.checked = current.automaticEnabled; message.value = current.savedMessage ?? current.preview?.defaultMessage ?? '';
+          automatic.checked = current.automaticEnabled;
+          attachments.load(current.savedImages, current.savedIncludeOwnImages);
+          postTitle.input.value = current.savedTitle ?? current.preview?.heading.replace(/^\*\*|\*\*$/g,'') ?? '';
+          message.value = current.savedMessage ?? current.preview?.defaultMessage ?? '';
           renderPreview(); renderReceipt(); checksLeft = 30; scheduleCheck(); position();
         }
       } catch (error) { if (!stopping) status.textContent = String(error.message || error); }
@@ -621,6 +815,7 @@ function attachX(entry, actions, state, more = actions) {
         const approvalResult = await request('/approve', { symbol: entry.symbol, cycleId: preview.cycleId, expectedHead: preview.expectedHead,
           xPost: xChoices.get(choiceKey)?.enabled === true && preview.draftRevision === state.draftRevision,
           xCaption: xChoices.get(choiceKey)?.caption,
+          xAttachments: xChoices.get(choiceKey)?.attachments,
           discordText: preview.draftRevision===state.draftRevision?window.watchlistDiscordText.get(choiceKey):undefined, draftRevision: preview.draftRevision, previewHash: preview.previewHash, notifyUsers: notificationChoices.get(choiceKey) === true, freeChat, ...(freeChat ? {freeChatCopy:window.watchlistConfirmedFreeChatCopy(entry.symbol)} : {}) });
         notificationChoices.delete(choiceKey);
         freeChatChoices.delete(choiceKey);

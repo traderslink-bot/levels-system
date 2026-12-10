@@ -1,3 +1,4 @@
+import type { WatchlistPostAttachments } from "../alerts/watchlist-post-attachments.js";
 import { ANALYSIS_UPDATE_EXPLANATION, type AnalysisUpdateContext } from "./watchlist-analysis-update-context.js";
 import { createHash } from "node:crypto";
 import { appendDiscordMentions, type WatchlistDiscordAudience } from "../alerts/watchlist-discord-mentions.js";
@@ -13,6 +14,7 @@ export type ReviewPublication = {
   notificationKind?: "listing" | "analysis";
   website: Record<string, unknown>;
   discordChunks: string[];
+  attachments?: WatchlistPostAttachments;
   /** Only new owner-approved publications opt into image attachments. */
   analysisImageVersion?: 1;
 };

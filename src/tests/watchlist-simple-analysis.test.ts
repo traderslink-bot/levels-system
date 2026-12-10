@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildSimpleAnalysisTestRequest, SIMPLE_ANALYSIS_SCHEMA } from '../lib/ai/watchlist-simple-analysis.js';
-import { prepareSimpleAnalysisInput, supplementSimpleUpside, addHistoricalFourHourReplay, orderSimpleAnalysisPullbacks } from '../lib/ai/watchlist-simple-input.js';
+import { explainMissingSimpleUpside, prepareSimpleAnalysisInput, supplementSimpleUpside, addHistoricalFourHourReplay, orderSimpleAnalysisPullbacks } from '../lib/ai/watchlist-simple-input.js';
 import { renderSimpleAnalysisPreviewDocument } from '../lib/ai/watchlist-simple-preview.js';
 
 test('chart-first packet removes synthetic candidate labels; raw prices survive untouched', () => {
@@ -172,4 +172,24 @@ test('presentation orders nearer pullback first without rewriting or removing ei
  assert.equal(ordered.upside,read.upside);
  assert.equal(JSON.stringify(read),original);
  assert.equal(orderSimpleAnalysisPullbacks(ordered),ordered);
+});
+
+test("an empty upside keeps the observed gap edge as a reference instead of filling an old high as a target", () => {
+  const draft = { setup: "Price broke the prior high.", upside: [], pullbacks: [], invalidation: null };
+  const packet = { currentPrice: 1.48, dataAsOf: Date.parse("2026-12-04T20:31:00Z"), priceAction: {
+    recentDailyBars: [
+      { dateIso: "2026-11-20T05:00:00Z", low: 3.30, high: 5.842 },
+      { dateIso: "2026-11-27T05:00:00Z", low: 6.50, high: 6.80 },
+      { dateIso: "2026-11-30T05:00:00Z", low: 0.50, high: 0.6777 },
+      { dateIso: "2026-12-04T05:00:00Z", low: 0.73, high: 1.48 },
+      { dateIso: "2026-12-07T05:00:00Z", low: 1.51, high: 1.55 },
+    ],
+  }, frozenResistanceSupplement: { levels: [{ price: 6.80 }] } };
+  const read = explainMissingSimpleUpside(supplementSimpleUpside(draft, packet), packet);
+  assert.deepEqual(read.upside, []);
+  assert.match(read.setup, /No nearby upside target.*\$3\.30, a chart reference only/s);
+  assert.doesNotMatch(read.setup, /\$6\.80|\$1\.51/);
+  assert.match(explainMissingSimpleUpside(draft, { currentPrice: 1.48 }).setup, /no|No higher|No nearby/);
+  const targeted = { ...draft, upside: [{ low: 1.6, high: 1.65, explanation: "Existing target" }] };
+  assert.equal(explainMissingSimpleUpside(targeted, packet), targeted);
 });
