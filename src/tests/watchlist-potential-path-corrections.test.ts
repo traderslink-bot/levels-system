@@ -22,33 +22,32 @@ function harness() {
     defer:(f:()=>Promise<void>)=>{gate=f;}, reactivate:()=>{identity="second";}, changeBasis:()=>{version="b";},
     project:()=>monitor.project(snapshot) as LiveWatchlistCardPatch };
 }
-test("cold and pending delivery clear only derived fields; current history rebuilds once per scoped revision", async()=>{
+test("cold and pending delivery keeps ordinary levels; outages keep the last corrected map", async()=>{
   const h=harness();
-  assert.equal(h.project().cards.fullLadder,null);
+  assert.equal(h.project().cards.fullLadder?.body,"old");
   await h.monitor.poll(); assert.equal(h.project().cards.fullLadder?.body,"old");
-  h.pending(true);await h.monitor.poll();assert.equal(h.project().cards.fullLadder,null);
+  h.pending(true);await h.monitor.poll();assert.equal(h.project().cards.fullLadder?.body,"old");
   assert.deepEqual(h.project().cards.companyInfo,card); assert.equal(h.builds(),0);
   h.pending(false);await h.monitor.poll();assert.equal(h.project().cards.fullLadder?.body,"a".repeat(64));
   h.global();await h.monitor.poll();assert.equal(h.builds(),1);
   assert.equal((h.monitor.project({...snapshot,symbol:"TWO"}) as LiveWatchlistCardPatch).cards.fullLadder?.body,"old");
-  h.network();await h.monitor.poll();assert.equal(h.project().cards.fullLadder,null);
+  h.network();await h.monitor.poll();assert.equal(h.project().cards.fullLadder?.body,"a".repeat(64));
 });
-test("incomplete history cannot replace withdrawn path; quote and owner content survive",async()=>{
+test("incomplete history retains ordinary levels and leaves owner content alone",async()=>{
   const h=harness();h.pending(false);h.fail();await h.monitor.poll();
   const quote={symbol:"ONE",type:"tickerData" as const,updatedAt:2,latestPrice:9,nearestSupport:4,nearestResistance:10};
-  assert.deepEqual(h.monitor.project(quote),{...quote,pathCorrection:h.project().pathCorrection,nearestSupport:null,
-    nearestResistance:null,nearestSupportLabel:null,nearestResistanceLabel:null,levelMap:null});
+  assert.deepEqual(h.monitor.project(quote),quote);
   const analysis={symbol:"ONE",updatedAt:2,cards:{tradersLinkAiRead:card}};
   assert.equal(h.monitor.project(analysis),analysis);
 });
 for(const change of ["reactivate","changeBasis"] as const) test(change+" during history read discards the old result",async()=>{
   const h=harness();h.pending(false);h.defer(async()=>{h[change]();});await h.monitor.poll();
-  assert.equal(h.project().cards.fullLadder,null);
+  assert.equal(h.project().cards.fullLadder?.body,"old");
 });
 test("an unavailable native aggregate is held without hammering history on every poll",async()=>{
   const h=harness();h.pending(false);h.fail();await h.monitor.poll();await h.monitor.poll();
   assert.equal(h.builds(),1);
-  assert.equal(h.project().pathCorrection?.held,true);
+  assert.equal(h.project().pathCorrection?.held,false);
 });
 test("HTTP retry projects the current map after admission and preserves the original payload",async()=>{
   const { LiveWatchlistHttpPublisher }=await import("../lib/live-watchlist/live-watchlist-publisher.js");
@@ -62,6 +61,18 @@ test("HTTP retry projects the current map after admission and preserves the orig
       return new Response(null,{status:200});
     }});
   await client.publish(snapshot);
-  assert.equal(sent[0].cards.fullLadder?.body,"old");assert.equal(sent[1].cards.fullLadder,null);
+  assert.equal(sent[0].cards.fullLadder?.body,"old");assert.equal(sent[1].cards.fullLadder?.body,"old");
   assert.deepEqual(snapshot.cards.fullLadder,card);
+});
+
+
+test("a quote or snapshot with no levels does not advance the path or clear saved cards", async () => {
+  const h = harness();
+  h.network();
+  await h.monitor.poll();
+  const quote = { type: "tickerData" as const, symbol: "ONE", updatedAt: 2, latestPrice: 5,
+    nearestSupport: null, nearestResistance: null, levelMap: null };
+  assert.equal(h.monitor.project(quote), quote);
+  const empty = { symbol: "ONE", updatedAt: 2, levelMap: null, cards: { nearestSupportResistance: null, fullLadder: null, companyInfo: card } };
+  assert.deepEqual(h.monitor.project(empty), { symbol: "ONE", updatedAt: 2, cards: { companyInfo: card } });
 });

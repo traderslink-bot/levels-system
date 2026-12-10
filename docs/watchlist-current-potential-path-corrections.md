@@ -7,3 +7,7 @@ For affected tickers the current display derives from uncached, split-adjusted A
 The companion Platform change independently orders the current map in stored state and the permission-checked detail view. Install Gateway support and the Platform fence before enabling this Runtime. The monotonic stamp is per Runtime writer, anchored to its clock. A Runtime clock rollback can delay acceptance of a new stamp. Rolling back Runtime alone leaves protected rows refusing unstamped level updates. Coordinate both sides or retain the stamp-producing writer.
 
 The isolated Runtime checkout combined the Watchlist source with Levels commit 2efcb00c492fc9d1d20d53ab0afdd2b8c3d055a7. Its full TypeScript check and 84 correction, historical-generation and publisher tests passed. The companion Platform passed 58 store/reconciliation tests and a focused TypeScript check. The tests used local fixtures and a simulated HTTP recipient. Production and real provider replay remain release verification.
+
+### Retain the available map while checking corrections
+
+The December 8 AUID live publication had a price, a published AI card, no level map and a held correction marker. Pending, unavailable or incomplete candle correction checks now keep the last corrected map for the current activation or the ordinary generated map. A split-adjusted Alpaca rebuild can use the verified timeframes present when coverage is limited. Website listing and draft approval rules are unchanged. A separately listed ticker continues to accept its level updates while an analysis awaits review.

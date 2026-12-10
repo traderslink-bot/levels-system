@@ -3356,8 +3356,11 @@ export class ManualWatchlistRuntimeManager {
           const { output, seriesMap } = await this.generateLevelsWithWatchlistConfiguration({
             symbol, historicalFetchService, referencePriceOverride: undefined,
           });
-          if (output.metadata.coverage !== "full" || Object.values(seriesMap).some(frame =>
-            frame.provider !== "alpaca" || frame.providerMetadata?.adjustment !== "split")) {
+          const available = output.metadata.availableTimeframes ?? [];
+          if (available.length === 0 || available.some(timeframe => {
+            const frame = seriesMap[timeframe];
+            return frame.provider !== "alpaca" || frame.providerMetadata?.adjustment !== "split";
+          })) {
             throw Error("Corrected Potential Path history is incomplete.");
           }
           return output;
@@ -3377,7 +3380,7 @@ export class ManualWatchlistRuntimeManager {
           ? buildLiveWatchlistPotentialPathPresentation(this.buildLevelSnapshotPayload(symbol, updatedAt)) : null;
         const patch = this.projectCurrentPotentialPath({ symbol, updatedAt, levelMap: view?.levelMap ?? null,
           cards: { fullLadder: view?.fullLadderCard ?? null, nearestSupportResistance: view?.nearestSupportResistanceCard ?? null } });
-        if ("cards" in patch && (patch.pathCorrection?.held || patch.levelMap)) await this.liveWatchlistPublisher.publish(patch);
+        if ("cards" in patch && patch.levelMap) await this.liveWatchlistPublisher.publish(patch);
       },
     });
     this.liveWatchlistPublisher =

@@ -23,6 +23,10 @@ test("listing-only approval publishes only its snapshot until acknowledged, neve
   assert.equal(isWatchlistPatchApproved({ ...patch, latestPrice: 4 } as any, gate, load), true);
   const draft = store.saveDraft({ cycleId: "listing", expectedHead: 3, actor: "generator", generationId: "later", payload: { symbol: "PDSB" } });
   assert.equal(isWatchlistPatchApproved({ ...patch, cards: { tradersLinkAiRead: { body: JSON.stringify({ symbol: "PDSB" }) } } } as any, gate, load), false);
+  const levelsOnly = { symbol: "PDSB", updatedAt: Date.now(), cards: { fullLadder: {
+    title: "Levels", body: "Support 4", source: "fixture", priceWhenPosted: 5, updatedAt: 1,
+  } } };
+  assert.equal(isWatchlistPatchApproved(levelsOnly, gate, load), true);
   assert.equal(store.read("listing")!.approved!.revision, approval.revision);
   assert.equal(draft.revision, 4);
 });

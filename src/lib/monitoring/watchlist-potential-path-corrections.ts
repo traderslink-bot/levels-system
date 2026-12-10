@@ -67,7 +67,7 @@ export class WatchlistPotentialPathCorrections<T> {
       let result: RuntimeTradeRevisions | undefined;
       try {
         result = !enabled ? { feed: "sip", symbols: {} } : await this.options.read({ symbols: batch, start: cutoff + 1 - windowMs, end: cutoff + 1 });
-      } catch { /* Unknown coverage holds the derived map until a verified read. */ }
+      } catch { /* Keep the previous map while waiting for a verified revision read. */ }
       const rebuilds: Array<() => Promise<void>> = [];
       const publications: Array<() => Promise<void>> = [];
       for (const [index, symbol] of batch.entries()) {
@@ -95,12 +95,12 @@ export class WatchlistPotentialPathCorrections<T> {
           if (saved.status !== "ordinary") saved.stamp = this.stamp();
           saved.dirty ||= saved.status !== "ordinary";
           saved.status = "ordinary";
+          delete saved.data;
         } else if (!result || row?.pending || saved.status !== "corrected" ||
                    saved.revision !== revision || saved.basis !== basis) {
           if (saved.status !== "held") saved.stamp = this.stamp();
           saved.dirty ||= saved.status !== "held";
           saved.status = "held";
-          delete saved.data;
           const retry = saved.retry;
           if (result && !row?.pending && (!retry || retry.revision !== revision || cutoff >= retry.after)) rebuilds.push(async () => {
             if (!current()) return;
@@ -139,11 +139,27 @@ export class WatchlistPotentialPathCorrections<T> {
       state = { identity, stamp: this.stamp(), managed: false, status: "held", dirty: true };
       this.states.set(patch.symbol, state);
     }
-    const pathCorrection = { stamp: state.stamp, held: state.status === "held" };
-    if (state.status === "ordinary") return { ...patch, pathCorrection };
-    const view = state.status === "corrected" && state.data !== undefined
-      ? this.options.render(patch.symbol, state.data, patch) : null;
-    const levelMap = view?.levelMap ?? null;
+    // Pending corrections must not publish a deletion. Prefer the last
+    // verified corrected result for this activation, then the ordinary map.
+    const pathCorrection = { stamp: state.stamp, held: false };
+    const view = state.data === undefined ? null : this.options.render(patch.symbol, state.data, patch);
+    if (!view?.levelMap && !view?.fullLadderCard && !view?.nearestSupportResistanceCard) {
+      if (!("cards" in patch)) {
+        return patch.levelMap ? { ...patch, pathCorrection } : patch;
+      }
+      if (patch.levelMap || patch.cards.nearestSupportResistance || patch.cards.fullLadder || patch.cards.levelMap) {
+        return { ...patch, pathCorrection };
+      }
+      const cards = { ...patch.cards };
+      delete cards.levelMap;
+      delete cards.nearestSupportResistance;
+      delete cards.fullLadder;
+      const preserved = { ...patch, cards };
+      delete preserved.levelMap;
+      return preserved;
+    }
+    if (!("cards" in patch) && !view.levelMap) return patch.levelMap ? { ...patch, pathCorrection } : patch;
+    const levelMap = view.levelMap;
     if ("cards" in patch) return { ...patch, pathCorrection, levelMap, cards: { ...patch.cards, levelMap: null,
       nearestSupportResistance: view?.nearestSupportResistanceCard ?? null, fullLadder: view?.fullLadderCard ?? null } };
     return { ...patch, pathCorrection, levelMap, nearestSupport: levelMap?.nearestSupport?.price ?? null,
