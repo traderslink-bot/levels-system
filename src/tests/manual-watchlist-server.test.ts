@@ -271,7 +271,7 @@ test("legacy OpenAI routes are opt-in and remain separate from website TradersLi
   );
   assert.match(
     MANUAL_WATCHLIST_SERVER_SOURCE,
-    /tradersLinkAiReadService = createTradersLinkAiReadServiceFromEnv\(\)/,
+    /tradersLinkAiReadService = createTradersLinkAiReadServiceFromEnv\(process\.env, undefined, format => aiPrompts\.selected\(format\)\)/,
   );
   assert.doesNotMatch(
     MANUAL_WATCHLIST_SERVER_SOURCE,

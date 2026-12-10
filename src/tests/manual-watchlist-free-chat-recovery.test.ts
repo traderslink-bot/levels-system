@@ -17,9 +17,23 @@ class Element {
   isConnected = false;
   parent?: Element;
   constructor(public tag: string) {}
-  append(...nodes: Element[]) { for (const node of nodes) { this.children.push(node); node.parent = this; node.isConnected = this.isConnected; } }
-  prepend(...nodes: Element[]) { this.children.unshift(...nodes); }
-  replaceChildren(...nodes: Element[]) { this.children = []; this.append(...nodes); }
+  append(...nodes: (Element | string)[]) {
+    this.children.push(...this.adopt(nodes));
+  }
+  prepend(...nodes: (Element | string)[]) {
+    this.children.unshift(...this.adopt(nodes));
+  }
+  replaceChildren(...nodes: (Element | string)[]) {
+    this.children = this.adopt(nodes);
+  }
+  private adopt(nodes: (Element | string)[]): Element[] {
+    return nodes.map(node => {
+      const child = typeof node === "string" ? Object.assign(new Element("#text"), { textContent: node }) : node;
+      child.parent = this;
+      child.isConnected = this.isConnected;
+      return child;
+    });
+  }
   setAttribute(key: string, value: string) { this.attributes[key] = value; }
   querySelector() { return null; }
   addEventListener(name: string, listener: () => void) { this.listeners[name] = listener; }
@@ -42,10 +56,11 @@ function harness() {
   const document = { body, createElement: (tag: string) => new Element(tag), createTextNode: (text: string) => Object.assign(new Element("#text"), { textContent: text }) };
   new Script(WATCHLIST_ROW_REVIEW.match(/<script>([\s\S]*?)<\/script>/)![1]!).runInNewContext({
     window, document, AbortSignal, Event, URLSearchParams, setTimeout: () => 1, clearTimeout() {},
-    fetch: async (_url: string, options: { method: string; body?: string }) => {
+    fetch: async (url: string, options: { method: string; body?: string }) => {
       const input = options.body ? JSON.parse(options.body) : undefined;
       calls.push({ method: options.method, input });
       if (!input) {
+        if (url.includes("/x-post?previewImages=1")) return Response.json({ images: [] });
         if (state.failNextRead) { state.failNextRead = false; return Response.json({ error: "Read unavailable" }, { status: 503 }); }
         return Response.json(model());
       }
